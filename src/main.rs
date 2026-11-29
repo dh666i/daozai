@@ -19,6 +19,8 @@ struct Shell {
     t0: Instant,
     #[cfg(windows)]
     frame_at: Instant,
+    #[cfg(windows)]
+    next_frame: Instant,
     /// 兼容渲染上一次请求读回画面的时刻（无输入的持续动画按约 30 帧/秒读回）。
     #[cfg(windows)]
     readback_at: Option<Instant>,
@@ -186,6 +188,8 @@ impl Shell {
             t0: Instant::now(),
             #[cfg(windows)]
             frame_at: Instant::now(),
+            #[cfg(windows)]
+            next_frame: Instant::now(),
             #[cfg(windows)]
             readback_at: None,
             #[cfg(windows)]
@@ -386,13 +390,14 @@ impl eframe::App for Shell {
         // 设置里改了岛体大小：下一帧起主窗口按新倍率栅格化，定位逻辑随像素比变化同步调整画布。
         #[cfg(windows)] eframe::set_root_viewport_scale(self.app.settings.island_scale());
         #[cfg(windows)]
-        if let Some(start)=_frame.interactive_frame_start {
-            self.frame_at=start;
-        } else {
-            // 用帧间隔限制刷新，绕过部分 Intel 驱动在垂直同步中的忙等待。
-            let delay=Duration::from_secs_f64(1.0/60.0).saturating_sub(self.frame_at.elapsed());
-            if !delay.is_zero(){std::thread::sleep(delay);}
-            self.frame_at=Instant::now();
+        {
+            self.frame_at = _frame.interactive_frame_start.unwrap_or_else(|| {
+                if let Some(wait) = self.next_frame.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                Instant::now()
+            });
+            self.next_frame = next_frame_deadline(self.next_frame, self.frame_at);
         }
         #[cfg(windows)]
         self.poll_tray();
@@ -660,7 +665,8 @@ impl eframe::App for Shell {
                     i.events.iter().any(|e|!matches!(e,egui::Event::Screenshot{..})),
                 ));
                 let changed=shot.as_ref().is_some_and(|image|native.present_frame(image.size,image.as_raw()));
-                let moving=!self.hidden && (out.interactive_transition || out.mascot_motion);
+                let moving = !self.hidden && (out.interactive_transition || out.mascot_motion
+                    || out.expanded && out.repaint_after == app::ACTIVE_FRAME_INTERVAL);
                 let previous=std::mem::replace(&mut self.was_interactive_transition,moving);
                 let capture_transition=moving || (previous && !self.hidden);
                 let interactive=other_input || capture_transition;
@@ -671,7 +677,7 @@ impl eframe::App for Shell {
                         None=>{
                             self.readback_at=Some(now);
                             let data=if capture_transition && self.app.render_compat_running {
-                                egui::UserData::new(eframe::InteractiveCapture(self.frame_at+Duration::from_secs_f64(1.0/60.0)))
+                                egui::UserData::new(eframe::InteractiveCapture(self.next_frame))
                             } else {Default::default()};
                             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(data));
                         }
@@ -836,12 +842,15 @@ impl eframe::App for Shell {
         self.app.settings_ui(ctx, autostart);
         self.app.mail_reader_ui(ctx);
 
-        // 翻页以帧起点为准，扣掉本帧已花的时间；入口处的限帧仍然生效。
-        #[cfg(windows)] let repaint_after=if self.hidden {Duration::from_secs(1)}
-            else if out.animating || out.interactive_transition {out.repaint_after.saturating_sub(self.frame_at.elapsed())}
-            else {out.repaint_after};
-        #[cfg(not(windows))] let repaint_after=out.repaint_after;
-        schedule_repaint(ctx,repaint_after);
+        #[cfg(windows)]
+        if !self.hidden && out.repaint_after == app::ACTIVE_FRAME_INTERVAL {
+            // The next update (or DX12 capture) waits on the same absolute deadline.
+            ctx.request_repaint();
+        } else {
+            schedule_repaint(ctx, if self.hidden { Duration::from_secs(1) } else { out.repaint_after });
+        }
+        #[cfg(not(windows))]
+        schedule_repaint(ctx, out.repaint_after);
         // 只记慢帧：卡顿反馈时能直接看出是渲染慢还是输入被吞（页面/展开状态一并记下）。
         let elapsed=frame_start.elapsed();
         if elapsed>=Duration::from_millis(60) {
@@ -905,6 +914,12 @@ mod quota_sig_tests {
 
 // ---------------- 系统信息 ----------------
 
+#[cfg(windows)]
+fn next_frame_deadline(previous: Instant, started: Instant) -> Instant {
+    let next = previous + app::ACTIVE_FRAME_INTERVAL;
+    if next > started { next } else { started + app::ACTIVE_FRAME_INTERVAL }
+}
+
 fn schedule_repaint(ctx:&egui::Context,interval:Duration){
     // egui 会预减一帧；本程序自行调度刷新，补回后才能保持实际的等待间隔。
     let predicted=ctx.input(|i|Duration::from_secs_f32(i.predicted_dt));
@@ -926,6 +941,16 @@ mod repaint_tests {
             delay=output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         delay
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn deadlines_absorb_subframe_jitter_and_skip_missed_frames() {
+        let start=Instant::now();
+        let period=app::ACTIVE_FRAME_INTERVAL;
+        assert_eq!(next_frame_deadline(start,start+Duration::from_micros(700)),start+period);
+        let late=start+period*3;
+        assert_eq!(next_frame_deadline(start,late),late+period);
     }
 
     #[test]

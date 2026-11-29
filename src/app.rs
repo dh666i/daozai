@@ -22,6 +22,7 @@ use std::path::PathBuf;
 // ---------- 几何（逻辑点；原版 125% 截图 ÷ 1.25） ----------
 pub const PW: f32 = 419.0; // 展开面板宽
 pub const PH: f32 = 140.0; // 展开面板高
+pub const ACTIVE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_nanos(16_666_667);
 pub const MUSIC_PAGE: usize = 0;
 pub const FOCUS_PAGE: usize = 1;
 pub const WATER_PAGE: usize = 2;
@@ -2042,7 +2043,7 @@ impl App {
             self.last_cursor = env.cursor;
         }
         if self.island_tool.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
-            self.island_tool = None;
+            if self.island_tool != Some(IslandTool::Sound) || !self.mixer.back() {self.island_tool=None;}
             self.forced_open_until = self.t + 1.0;
         }
         if self.music_volume_open && ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
@@ -2360,9 +2361,11 @@ impl App {
             || self.notice.as_ref().is_some_and(|notice|notice.meeting.is_some());
         let power_motion = !self.fullscreen_hidden && crate::peripherals::ui::needs_frame(&ctx);
         let animating=transitioning || ambient || power_motion || mascot_motion;
-        let repaint_after=std::time::Duration::from_secs_f64(if transitioning || power_motion || mascot_motion {
-            1.0/60.0
-        } else if ambient {1.0/30.0} else {1.0});
+        let visible_panel = self.open && !env.screen_locked && !env.fullscreen_hidden;
+        let repaint_after = if visible_panel || transitioning || power_motion || mascot_motion {
+            ACTIVE_FRAME_INTERVAL
+        } else if ambient { std::time::Duration::from_secs_f64(1.0 / 30.0) }
+        else { std::time::Duration::from_secs(1) };
         cmds.append(&mut self.pending);
         let next_hit=if side {self.side_hit_rect(win,self.progress())} else {self.hit_rect(cx,top,self.progress())};
         if page_before!=self.page && self.open {
@@ -3274,7 +3277,10 @@ impl App {
         let (hover, press) = c.hover_t(&back);
         paint::chevron(c, 20.0, 18.0, -1.0, hover, press);
         c.text(37.0,25.0,tool.title(),size::TITLE,W::Bold,theme::WHITE,H::Left);
-        if back.clicked() { self.island_tool = None; return; }
+        if back.clicked() {
+            if tool != IslandTool::Sound || !self.mixer.back() {self.island_tool=None;}
+            return;
+        }
         let bounds = c.rect(18.0, 39.0, PW - 36.0, self.expanded_height() - 58.0);
         let mut ui = egui::Ui::new(c.ui.ctx().clone(),egui::Id::new(("island-tool", tool, c.live)),
             egui::UiBuilder::new().max_rect(bounds).layer_id(c.painter.layer_id()).style(c.ui.style().clone()));
@@ -3295,9 +3301,14 @@ impl App {
             widget.fg_stroke.color = Color32::from_gray(235);
             widget.corner_radius = egui::CornerRadius::same(6);
         }
+        if tool == IslandTool::Sound {
+            let scroll=self.mixer.ui(&mut ui);
+            if c.live { self.content_scroll=Some(scroll); }
+            return;
+        }
         let scroll = egui::ScrollArea::vertical().id_salt(tool).max_height(bounds.height())
             .auto_shrink([false, false]).show(&mut ui, |ui| match tool {
-                IslandTool::Sound => self.mixer.ui(ui),
+                IslandTool::Sound => unreachable!(),
                 IslandTool::Downloads => {
                     if self.downloads.ui(ui, &mut self.settings.browser_downloads, cmds) { self.settings.save(); }
                 }

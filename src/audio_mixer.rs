@@ -1,3 +1,4 @@
+mod view;
 use eframe::egui;
 use std::{sync::mpsc, time::Duration};
 
@@ -356,12 +357,12 @@ mod win {
 }
 
 struct Worker {
-    actions: mpsc::SyncSender<Action>,
+    actions: mpsc::Sender<Action>,
     snapshots: mpsc::Receiver<(Option<Snapshot>, String)>,
 }
 impl Worker {
     fn start() -> Self {
-        let (tx, rx) = mpsc::sync_channel(12);
+        let (tx, rx) = mpsc::channel::<Action>();
         let (results, snapshots) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             #[cfg(windows)]
@@ -392,9 +393,25 @@ impl Worker {
                         }
                     }
                     match rx.recv_timeout(Duration::from_secs(2)) {
-                        Ok(a) => {
-                            if let Err(e) = win::apply(&a) {
-                                message = format!("音频操作失败：{e}");
+                        Ok(first) => {
+                            let mut batch: Vec<Action> = Vec::new();
+                            for action in std::iter::once(first).chain(rx.try_iter()) {
+                                if let (
+                                    Some(Action::Volume(prev, level)),
+                                    Action::Volume(app, next),
+                                ) = (batch.last_mut(), &action)
+                                {
+                                    if prev.group == app.group {
+                                        *level = *next;
+                                        continue;
+                                    }
+                                }
+                                batch.push(action);
+                            }
+                            for action in batch {
+                                if let Err(e) = win::apply(&action) {
+                                    message = format!("音频操作失败：{e}");
+                                }
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => (),
@@ -419,74 +436,106 @@ impl Worker {
 }
 #[derive(Default)]
 pub(crate) struct Mixer {
+    view: view::MixerView,
     worker: Option<Worker>,
     data: Snapshot,
+    loaded: bool,
     error: String,
 }
 impl Mixer {
     pub fn sleep(&mut self) {
         self.worker = None;
     }
-
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn back(&mut self) -> bool {
+        self.view.back()
+    }
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> (egui::Id, f32) {
         let worker = self.worker.get_or_insert_with(Worker::start);
-        while let Ok((snap, message)) = worker.snapshots.try_recv() {
-            if let Some(s) = snap {
-                self.data = s;
+        while let Ok((snapshot, message)) = worker.snapshots.try_recv() {
+            self.loaded = true;
+            if let Some(snapshot) = snapshot {
+                self.data = snapshot;
             }
-            if !message.is_empty() {
-                self.error = message;
+            self.error = message;
+        }
+        let (scroll, action) = self.view.show(ui, &self.data, self.loaded, &self.error);
+        if let Some(action) = action {
+            if worker.actions.send(action).is_err() {
+                self.error = "音频服务已断开".into();
+                self.worker = None;
             }
         }
-        let mut action = None;
-        ui.label(egui::RichText::new("播放设备").strong());
-        for dev in &self.data.outputs {
-            if ui.radio(dev.default, &dev.name).clicked() && !dev.default {
-                action = Some(Action::Output(dev.id.clone()));
-            }
-        }
-        if self.data.outputs.is_empty() {
-            ui.weak("暂无可用播放设备");
-        }
-        ui.separator();
-        ui.label(egui::RichText::new("应用音量").strong());
-        if self.data.apps.is_empty() {
-            ui.weak("暂无音频会话");
-        }
-        for s in &self.data.apps {
-            ui.push_id(&s.group, |ui| {
-                ui.label(&s.name);
-                ui.horizontal(|ui| {
-                    let key = ui.id().with("adjust-volume");
-                    let mut level = ui.data(|v| v.get_temp::<u32>(key)).unwrap_or(s.volume);
-                    let slider = ui.add(egui::Slider::new(&mut level, 0..=100).suffix("%"));
-                    if slider.dragged() {
-                        ui.data_mut(|v| v.insert_temp(key, level));
+        scroll
+    }
+}
+
+#[cfg(test)]
+impl Mixer {
+    pub(crate) fn fixture(&mut self, devices: bool, live: bool) {
+        let outputs = [
+            "扬声器 (Realtek USB Audio)",
+            "SPDIF 接口 (Realtek USB Audio)",
+            "入梦扬声器 (VB-Audio Cable A)",
+            "头戴式耳机 (HyperX Virtual Surround Sound)",
+        ];
+        let apps = [
+            "cloudmusic",
+            "系统声音",
+            "Microsoft Edge",
+            "Discord",
+            "一个用于检查超长名称的音频应用",
+            "OBS Studio",
+        ];
+        self.data.outputs = outputs
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Endpoint {
+                id: i.to_string(),
+                name: name.to_string(),
+                default: i == 0,
+            })
+            .collect();
+        self.data.apps = group_apps(
+            apps.iter()
+                .enumerate()
+                .map(|(i, name)| Session {
+                    endpoint: "0".into(),
+                    id: i.to_string(),
+                    group: if i == 1 {
+                        "system".into()
+                    } else {
+                        name.to_string()
+                    },
+                    name: name.to_string(),
+                    volume: [68, 35, 86, 77, 23, 52][i],
+                    muted: i == 3,
+                })
+                .collect(),
+        );
+        #[cfg(windows)]
+        if live {
+            use windows::Win32::System::Com::*;
+            unsafe {
+                let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if let Ok(snapshot) = win::snapshot() {
+                    if !snapshot.outputs.is_empty() {
+                        self.data = snapshot;
                     }
-                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-                        action = Some(Action::Volume(s.clone(), level));
-                        ui.data_mut(|v| v.remove::<u32>(key));
-                    }
-                    let mut muted = s.muted;
-                    if ui.checkbox(&mut muted, "静音").changed() {
-                        action = Some(Action::Mute(s.clone(), muted));
-                    }
-                });
-            });
-        }
-        if ui.button("刷新设备").clicked() {
-            action = Some(Action::Refresh);
-        }
-        if let Some(a) = action {
-            if worker.actions.try_send(a).is_err() {
-                self.error = "音频设备忙，请稍后重试".into()
-            } else {
-                self.error.clear()
+                }
+                if init.is_ok() {
+                    CoUninitialize();
+                }
             }
         }
-        if !self.error.is_empty() {
-            ui.label(&self.error);
-        }
-        ui.ctx().request_repaint_after(Duration::from_millis(200));
+        #[cfg(not(windows))]
+        let _ = live;
+        self.view.choosing = devices;
+        self.loaded = true;
+        let (tx, _) = mpsc::channel();
+        let (_, rx) = mpsc::sync_channel(1);
+        self.worker = Some(Worker {
+            actions: tx,
+            snapshots: rx,
+        });
     }
 }

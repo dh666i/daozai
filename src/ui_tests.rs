@@ -71,16 +71,57 @@ fn island_tools_fit_side_docks_and_accept_drops_at_the_lower_edge(){
 fn island_tools_gallery(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_TOOL_PREVIEW_DIR").unwrap());
-    for name in ["transfer","airdrop","sound","downloads"]{
+    for name in ["transfer","airdrop","sound","sound-devices","downloads"]{
         let mut h=H::new();
         match name{
             "transfer"=>h.app.open_transfer(),
             "airdrop"=>{h.app.open_transfer();h.app.transfer.show_native();},
-            "sound"=>h.app.open_mixer(),
+            "sound"|"sound-devices"=>{h.app.open_mixer();h.app.mixer.fixture(name=="sound-devices",true);},
             _=>h.app.open_downloads()
         }
         let mut raster=feature_raster();
-        shoot_feature(&mut h,&mut raster,&dest,name,70,Some(H::local(200.,70.)),"2026-11-29");
+        if name.starts_with("sound"){
+            shoot_feature(&mut h,&mut raster,&dest,name,5,Some(H::local(200.,28.)),"2026-11-29");
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        shoot_feature(&mut h,&mut raster,&dest,name,70,Some(H::local(200.,28.)),"2026-11-29");
+    }
+}
+
+
+#[test]
+fn mixer_keeps_current_output_fixed_and_selects_devices_in_place() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.open_mixer();h.app.mixer.fixture(false,false);
+    h.hover(H::local(190.,90.),0.9);
+    let text_rect=|h:&H,label:&str| h.shapes.iter().find_map(|s|match &s.shape{
+        egui::Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains(t.visual_bounding_rect().center())=>Some(t.visual_bounding_rect()),_=>None});
+    let output=text_rect(&h,"扬声器 · Realtek USB Audio").unwrap();
+    assert!(text_rect(&h,"应用音量").is_some());
+    assert!(text_rect(&h,"头戴式耳机 · HyperX Virtual Surround Sound").is_none());
+    h.hover(H::local(200.,164.),0.2);h.wheel(-90.);
+    for _ in 0..15{h.frame(vec![]);}
+    assert_eq!(text_rect(&h,"扬声器 · Realtek USB Audio").unwrap(),output);
+    h.click_text("播放设备");h.frame(vec![]);
+    assert!(text_rect(&h,"选择输出设备").is_some());
+    assert!(text_rect(&h,"头戴式耳机 · HyperX Virtual Surround Sound").is_some());
+    h.frame(vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}]);
+    assert_eq!(h.app.island_tool,Some(crate::app::IslandTool::Sound));
+    h.frame(vec![]);assert!(text_rect(&h,"应用音量").is_some());
+}
+
+#[test]
+fn visible_expanded_pages_keep_the_active_frame_clock() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings.dock=crate::model::Dock::Left;
+    h.app.settings.visible_pages.fill(true);
+    let p=Some(Pos2::new(42.0,crate::side_dock::SIDE_H/2.0));
+    for page in 0..crate::app::PAGE_COUNT {
+        h.app.show_page(page);
+        for _ in 0..60 {side_frame(&mut h,p);}
+        let out=side_frame(&mut h,p);
+        assert!(out.expanded);
+        assert_eq!(out.repaint_after,crate::app::ACTIVE_FRAME_INTERVAL,"page {page}");
     }
 }
 
