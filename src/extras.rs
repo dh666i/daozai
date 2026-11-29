@@ -557,6 +557,7 @@ impl App {
                     if a.source==AlertSource::Internal {
                         match a.title.as_str(){
                             "下载完成"=>{self.open_downloads();return;}
+                            "隔空投送"=>{self.open_transfer();self.transfer.show_native();return;}
                             "外设已充满"|"外设电量低"=>{self.show_page(crate::app::PERIPHERALS_PAGE);return;}
                             _=>{}
                         }

@@ -71,6 +71,7 @@ pub mod smtc;
 pub mod music_volume;
 mod audio_mixer;
 mod downloads;
+pub mod airdrop;
 mod transfer;
 pub mod theme;
 pub mod settings_theme;

@@ -297,7 +297,6 @@ fn bytes(n: u64) -> String {
 }
 #[derive(Default)]
 pub(crate) struct Downloads {
-    pub open: bool,
     bridge: Option<Bridge>,
     attempted: bool,
     message: String,
@@ -332,73 +331,117 @@ impl Downloads {
     }
     pub(crate) fn ui(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         enabled: &mut bool,
         cmds: &mut Vec<crate::app::Cmd>,
     ) -> bool {
-        if !self.open {
-            return false;
-        }
         let initial = *enabled;
-        let mut close = false;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daozai-downloads"),egui::ViewportBuilder::default().with_title("浏览器下载 · 岛仔").with_icon(crate::theme::app_icon()).with_inner_size([480.,410.]),|ctx,_|{
-            close=ctx.input(|i|i.viewport().close_requested());
-            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16)).show(ctx,|ui|{
-                crate::extras::settings_apply_style(ui);
-                egui::ScrollArea::vertical().show(ui,|ui|{
-                ui.checkbox(enabled,"浏览器下载上岛");
-                if *enabled && self.bridge.is_none() && self.attempted && ui.button("重试连接").clicked(){self.attempted=false;}
-                if let Some(b)=&self.bridge{
-                    let disconnected=b.hub.lock().map(|h|h.clients.is_empty()).unwrap_or(true);
-                    egui::CollapsingHeader::new("配对 Chrome / Edge").default_open(disconnected).show(ui,|ui|{
-                        ui.label("在浏览器扩展管理页启用开发者模式，选择「加载已解压的扩展」，然后在岛仔扩展中粘贴配对码。");
-                        ui.horizontal_wrapped(|ui|{
-                            if ui.button("打开扩展目录").clicked(){match extension_folder(){Ok(p)=>cmds.push(crate::app::Cmd::Open(p)),Err(e)=>self.message=e}}
-                            if ui.button("复制配对码").clicked(){ctx.copy_text(b.token.clone());self.message="配对码已复制".into();}
-                        });
-                    });
-                    ui.separator();
-                    let mut actions=vec![];
-                    if let Ok(mut hub)=b.hub.lock(){
-                        if hub.clients.values().all(|c|c.items.is_empty()){ui.weak("暂无下载任务");}
-                        for (id,c) in &hub.clients{
-                            let online=c.at.elapsed()<ALIVE;
-                            for item in &c.items{
-                                ui.label(egui::RichText::new(&item.name).strong());
-                                let state=if !online{"浏览器已离线"}else if item.state=="complete"{"已完成"}else if item.paused{"已暂停"}else if item.state=="interrupted"{"已中断"}else{"下载中"};
-                                ui.small(format!("{} · {} · {}{}{}",c.browser,state,bytes(item.received),
-                                    if item.speed>0 && !item.paused && item.state=="in_progress"{format!(" · {}/s",bytes(item.speed))}else{String::new()},
-                                    if item.eta>0 && !item.paused && item.state=="in_progress"{format!(" · 剩余 {} 秒",item.eta)}else{String::new()}));
-                                if item.total>0{ui.add(egui::ProgressBar::new((item.received as f32/item.total as f32).clamp(0.,1.)).show_percentage());}
-                                ui.horizontal(|ui|{
-                                    if item.state=="in_progress" || item.resumable {
-                                        let (action,label)=if item.paused||item.state=="interrupted"{("resume","继续")}else{("pause","暂停")};
-                                        let ready=online && !c.pending.iter().any(|p|p.id==item.id);
-                                        if ui.add_enabled(ready,egui::Button::new(label)).clicked(){actions.push((id.clone(),item.id,action));}
-                                        if item.state=="in_progress" && ui.add_enabled(ready,egui::Button::new("取消下载")).clicked(){actions.push((id.clone(),item.id,"cancel"));}
-                                    }
-                                    if item.state=="complete"{
-                                        let p=PathBuf::from(&item.path);
-                                        if p.is_absolute() && !item.path.starts_with(r"\\"){
-                                            if ui.button("在文件夹中显示").clicked(){cmds.push(crate::app::Cmd::Reveal(p.clone()));}
-                                            if ui.button("打开文件").clicked(){cmds.push(crate::app::Cmd::Open(p));}
-                                        }
-                                    }
-                                });
-                                ui.separator();
+        ui.checkbox(enabled, "浏览器下载上岛");
+        if *enabled && self.bridge.is_none() && self.attempted && ui.button("重试连接").clicked()
+        {
+            self.attempted = false;
+        }
+        if let Some(b) = &self.bridge {
+            let disconnected = b.hub.lock().map(|h| h.clients.is_empty()).unwrap_or(true);
+            egui::CollapsingHeader::new("配对 Chrome / Edge").default_open(disconnected).show(ui,|ui|{
+                ui.label("在浏览器扩展管理页启用开发者模式，选择「加载已解压的扩展」，然后在岛仔扩展中粘贴配对码。");
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("打开扩展目录").clicked(){match extension_folder(){Ok(p)=>cmds.push(crate::app::Cmd::Open(p)),Err(e)=>self.message=e}}
+                    if ui.button("复制配对码").clicked(){ui.ctx().copy_text(b.token.clone());self.message="配对码已复制".into();}
+                });
+            });
+            ui.separator();
+            let mut actions = vec![];
+            if let Ok(mut hub) = b.hub.lock() {
+                if hub.clients.values().all(|c| c.items.is_empty()) {
+                    ui.weak("暂无下载任务");
+                }
+                for (id, c) in &hub.clients {
+                    let online = c.at.elapsed() < ALIVE;
+                    for item in &c.items {
+                        ui.label(egui::RichText::new(&item.name).strong());
+                        let state = if !online {
+                            "浏览器已离线"
+                        } else if item.state == "complete" {
+                            "已完成"
+                        } else if item.paused {
+                            "已暂停"
+                        } else if item.state == "interrupted" {
+                            "已中断"
+                        } else {
+                            "下载中"
+                        };
+                        ui.small(format!(
+                            "{} · {} · {}{}{}",
+                            c.browser,
+                            state,
+                            bytes(item.received),
+                            if item.speed > 0 && !item.paused && item.state == "in_progress" {
+                                format!(" · {}/s", bytes(item.speed))
+                            } else {
+                                String::new()
+                            },
+                            if item.eta > 0 && !item.paused && item.state == "in_progress" {
+                                format!(" · 剩余 {} 秒", item.eta)
+                            } else {
+                                String::new()
                             }
-                            if !c.error.is_empty(){ui.label(&c.error);}
+                        ));
+                        if item.total > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(
+                                    (item.received as f32 / item.total as f32).clamp(0., 1.),
+                                )
+                                .show_percentage(),
+                            );
                         }
-                        for (c,id,a) in actions{hub.command(&c,id,a);}
+                        ui.horizontal(|ui| {
+                            if item.state == "in_progress" || item.resumable {
+                                let (action, label) = if item.paused || item.state == "interrupted"
+                                {
+                                    ("resume", "继续")
+                                } else {
+                                    ("pause", "暂停")
+                                };
+                                let ready = online && !c.pending.iter().any(|p| p.id == item.id);
+                                if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                                    actions.push((id.clone(), item.id, action));
+                                }
+                                if item.state == "in_progress"
+                                    && ui
+                                        .add_enabled(ready, egui::Button::new("取消下载"))
+                                        .clicked()
+                                {
+                                    actions.push((id.clone(), item.id, "cancel"));
+                                }
+                            }
+                            if item.state == "complete" {
+                                let p = PathBuf::from(&item.path);
+                                if p.is_absolute() && !item.path.starts_with(r"\\") {
+                                    if ui.button("在文件夹中显示").clicked() {
+                                        cmds.push(crate::app::Cmd::Reveal(p.clone()));
+                                    }
+                                    if ui.button("打开文件").clicked() {
+                                        cmds.push(crate::app::Cmd::Open(p));
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
+                    if !c.error.is_empty() {
+                        ui.label(&c.error);
                     }
                 }
-                if !self.message.is_empty(){ui.small(&self.message);}
-            });});
-            ctx.request_repaint_after(Duration::from_millis(700));
-        });
-        if close {
-            self.open = false
+                for (c, id, a) in actions {
+                    hub.command(&c, id, a);
+                }
+            }
         }
+        if !self.message.is_empty() {
+            ui.small(&self.message);
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(700));
         initial != *enabled
     }
 }

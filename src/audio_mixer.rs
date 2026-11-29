@@ -419,17 +419,16 @@ impl Worker {
 }
 #[derive(Default)]
 pub(crate) struct Mixer {
-    pub open: bool,
     worker: Option<Worker>,
     data: Snapshot,
     error: String,
 }
 impl Mixer {
-    pub fn ui(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            self.worker = None;
-            return;
-        }
+    pub fn sleep(&mut self) {
+        self.worker = None;
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
         let worker = self.worker.get_or_insert_with(Worker::start);
         while let Ok((snap, message)) = worker.snapshots.try_recv() {
             if let Some(s) = snap {
@@ -439,82 +438,55 @@ impl Mixer {
                 self.error = message;
             }
         }
-        let mut close = false;
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("daozai-sound-mixer"),
-            egui::ViewportBuilder::default()
-                .with_title("声音 · 岛仔")
-                .with_icon(crate::theme::app_icon())
-                .with_inner_size([440., 400.]),
-            |ctx, _| {
-                close = ctx.input(|i| i.viewport().close_requested());
-                ctx.request_repaint_after(Duration::from_millis(200));
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16))
-                    .show(ctx, |ui| {
-                        crate::extras::settings_apply_style(ui);
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            let mut action = None;
-                            ui.label(egui::RichText::new("播放设备").strong());
-                            for dev in &self.data.outputs {
-                                if ui.radio(dev.default, &dev.name).clicked() && !dev.default {
-                                    action = Some(Action::Output(dev.id.clone()));
-                                }
-                            }
-                            if self.data.outputs.is_empty() {
-                                ui.weak("暂无可用播放设备");
-                            }
-                            ui.separator();
-                            ui.label(egui::RichText::new("应用音量").strong());
-                            if self.data.apps.is_empty() {
-                                ui.weak("暂无音频会话");
-                            }
-                            for s in &self.data.apps {
-                                ui.push_id(&s.group, |ui| {
-                                    ui.label(&s.name);
-                                    ui.horizontal(|ui| {
-                                        let key = ui.id().with("adjust-volume");
-                                        let mut level =
-                                            ui.data(|v| v.get_temp::<u32>(key)).unwrap_or(s.volume);
-                                        let slider = ui.add(
-                                            egui::Slider::new(&mut level, 0..=100).suffix("%"),
-                                        );
-                                        if slider.dragged() {
-                                            ui.data_mut(|v| v.insert_temp(key, level));
-                                        }
-                                        if slider.drag_stopped()
-                                            || (slider.changed() && !slider.dragged())
-                                        {
-                                            action = Some(Action::Volume(s.clone(), level));
-                                            ui.data_mut(|v| v.remove::<u32>(key));
-                                        }
-                                        let mut muted = s.muted;
-                                        if ui.checkbox(&mut muted, "静音").changed() {
-                                            action = Some(Action::Mute(s.clone(), muted));
-                                        }
-                                    });
-                                });
-                            }
-                            if ui.button("刷新设备").clicked() {
-                                action = Some(Action::Refresh);
-                            }
-                            if let Some(a) = action {
-                                if worker.actions.try_send(a).is_err() {
-                                    self.error = "音频设备忙，请稍后重试".into()
-                                } else {
-                                    self.error.clear()
-                                }
-                            }
-                            if !self.error.is_empty() {
-                                ui.label(&self.error);
-                            }
-                        });
-                    });
-            },
-        );
-        if close {
-            self.open = false;
-            self.worker = None;
+        let mut action = None;
+        ui.label(egui::RichText::new("播放设备").strong());
+        for dev in &self.data.outputs {
+            if ui.radio(dev.default, &dev.name).clicked() && !dev.default {
+                action = Some(Action::Output(dev.id.clone()));
+            }
         }
+        if self.data.outputs.is_empty() {
+            ui.weak("暂无可用播放设备");
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("应用音量").strong());
+        if self.data.apps.is_empty() {
+            ui.weak("暂无音频会话");
+        }
+        for s in &self.data.apps {
+            ui.push_id(&s.group, |ui| {
+                ui.label(&s.name);
+                ui.horizontal(|ui| {
+                    let key = ui.id().with("adjust-volume");
+                    let mut level = ui.data(|v| v.get_temp::<u32>(key)).unwrap_or(s.volume);
+                    let slider = ui.add(egui::Slider::new(&mut level, 0..=100).suffix("%"));
+                    if slider.dragged() {
+                        ui.data_mut(|v| v.insert_temp(key, level));
+                    }
+                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                        action = Some(Action::Volume(s.clone(), level));
+                        ui.data_mut(|v| v.remove::<u32>(key));
+                    }
+                    let mut muted = s.muted;
+                    if ui.checkbox(&mut muted, "静音").changed() {
+                        action = Some(Action::Mute(s.clone(), muted));
+                    }
+                });
+            });
+        }
+        if ui.button("刷新设备").clicked() {
+            action = Some(Action::Refresh);
+        }
+        if let Some(a) = action {
+            if worker.actions.try_send(a).is_err() {
+                self.error = "音频设备忙，请稍后重试".into()
+            } else {
+                self.error.clear()
+            }
+        }
+        if !self.error.is_empty() {
+            ui.label(&self.error);
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
 }

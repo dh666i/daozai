@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "1.3.2"
+version = "1.3.3"
 authors = ["chichi"]
 edition = "2021"
 license = "MIT"
@@ -64,6 +64,7 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 
 [target.'cfg(windows)'.dependencies]
 hidapi = { version = "2.6.7", default-features = false }
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "io-util", "macros"] }
 roxmltree = "0.19"
 ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
@@ -72,7 +73,7 @@ rqrr = "0.10"
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
 memmap2 = "0.9.12"
 windows = { version = "0.58", features = [
-  "Win32_Foundation",
+  "Win32_Foundation", "Win32_System_Pipes", "Win32_System_RemoteDesktop",
   "Win32_Globalization",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_Dwm",
@@ -81,7 +82,7 @@ windows = { version = "0.58", features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem",
   "Win32_System_DataExchange",
-  "Win32_Security",
+  "Win32_Security", "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
   "Win32_System_Power",
   "Win32_System_Registry",

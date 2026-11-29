@@ -21,6 +21,69 @@ use std::sync::Mutex;
 
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+
+#[test]
+fn desktop_tools_render_in_the_root_island_and_back_returns_to_parent() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let point=Pos2::new(WIN_W/2.0,74.0);
+    h.app.open_transfer();
+    h.hover(point,1.0);
+    h.click_text("浏览文件");
+    h.frame(vec![]);
+    h.click_text("完成 · 0");
+    h.frame(vec![]);
+    h.click_text("隔空投送");
+    h.frame(vec![]);
+    let texts=|h:&H|h.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_owned()),_=>None}).collect::<Vec<_>>();
+    assert!(texts(&h).iter().any(|s|s=="启用隔空投送"));
+    assert!(!h.app.settings_open);
+    h.click(Pos2::new((WIN_W-PW)/2.0+20.0,18.0));
+    h.frame(vec![]);assert!(h.app.island_tool.is_none());assert_eq!(h.app.page(),crate::app::SHELF_PAGE);
+    h.click_text("下载");h.hover(point,0.7);
+    assert!(texts(&h).iter().any(|s|s=="浏览器下载上岛"));
+    h.wheel(-60.0);
+    assert_eq!(h.app.island_tool,Some(crate::app::IslandTool::Downloads));
+    h.app.open_mixer();h.hover(point,0.7);
+    assert_eq!(h.app.page(),crate::app::MUSIC_PAGE);assert!(texts(&h).iter().any(|s|s=="播放设备"));
+    h.frame(vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}]);
+    assert!(h.app.island_tool.is_none());assert!(h.app.open);assert!(!h.app.settings_open);
+}
+
+#[test]
+fn island_tools_fit_side_docks_and_accept_drops_at_the_lower_edge(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for dock in [crate::model::Dock::Left,crate::model::Dock::Right]{
+        let mut h=H::new(); h.app.settings.dock=dock; h.app.open_transfer();
+        let x=if dock==crate::model::Dock::Left{4.0}else{crate::side_dock::SIDE_W-4.0};
+        let cursor=Pos2::new(x,crate::side_dock::SIDE_H/2.0);
+        let mut out=side_frame(&mut h,Some(cursor));
+        for _ in 0..60 {out=side_frame(&mut h,Some(cursor));}
+        let drop=out.file_drop_zone.unwrap();
+        assert!(drop.height() >= h.app.expanded_height()-1.0);
+        assert!(drop.center().y>100.0);
+        assert!(out.expanded);
+    }
+}
+
+#[test]
+#[ignore="按需渲染岛内页面"]
+fn island_tools_gallery(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_TOOL_PREVIEW_DIR").unwrap());
+    for name in ["transfer","airdrop","sound","downloads"]{
+        let mut h=H::new();
+        match name{
+            "transfer"=>h.app.open_transfer(),
+            "airdrop"=>{h.app.open_transfer();h.app.transfer.show_native();},
+            "sound"=>h.app.open_mixer(),
+            _=>h.app.open_downloads()
+        }
+        let mut raster=feature_raster();
+        shoot_feature(&mut h,&mut raster,&dest,name,70,Some(H::local(200.,70.)),"2026-11-29");
+    }
+}
+
 #[test]
 fn gemini_connect_form_opens_default_browser_without_claiming_connection(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

@@ -39,6 +39,18 @@ pub const PERIPHERALS_PAGE: usize = 10;
 pub const PAGE_COUNT: usize = PERIPHERALS_PAGE + 1;
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum IslandTool { Transfer, Downloads, Sound }
+
+impl IslandTool {
+    fn parent(self) -> usize {
+        match self { Self::Sound => MUSIC_PAGE, Self::Transfer | Self::Downloads => SHELF_PAGE }
+    }
+    fn title(self) -> &'static str {
+        match self { Self::Sound => "声音", Self::Transfer => "文件互传", Self::Downloads => "浏览器下载" }
+    }
+}
+
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
 pub const BAR_H: f32 = 30.0; // 收起药丸高
 pub(crate) const HUD_W: f32 = 260.0;
@@ -772,6 +784,7 @@ pub struct App {
     /// 置物架页的两个分栏：0 = 文件，1 = 剪贴板。
     pub(crate) shelf_tab: usize,
     pub(crate) screen_tools: crate::screen_tools::ScreenTools,
+    pub(crate) island_tool: Option<IslandTool>,
     pub(crate) transfer: crate::transfer::Transfer,
     pub(crate) downloads: crate::downloads::Downloads,
     pub(crate) mixer: crate::audio_mixer::Mixer,
@@ -972,6 +985,7 @@ impl App {
             confirm_clear: None,
             shelf_tab: 0,
             screen_tools: Default::default(),
+            island_tool: None,
             transfer: Default::default(),
             downloads: Default::default(),
             mixer: Default::default(),
@@ -1546,6 +1560,7 @@ impl App {
             return;
         }
         self.notice=None;
+        self.island_tool = None;
         self.go(page,1.0);
         self.open=true; self.forced_open_until=self.t+4.0;
         self.w.tune(OPEN_W.0,OPEN_W.1);self.h.tune(OPEN_H.0,OPEN_H.1);
@@ -1566,15 +1581,33 @@ impl App {
 
     pub fn recording_active(&self) -> bool { self.screen_tools.active() }
 
-    pub fn open_transfer(&mut self) { self.transfer.show(None); }
-    pub fn open_downloads(&mut self) { self.downloads.open = true; }
-    pub fn open_mixer(&mut self) { self.mixer.open = true; }
-    pub fn desktop_tools_ui(&mut self, ctx: &egui::Context) {
-        self.transfer.ui(ctx);
-        self.mixer.ui(ctx);
+    fn open_island_tool(&mut self, tool: IslandTool) {
+        let parent = tool.parent();
+        if !self.module_on(parent) {
+            self.set_page_visible(parent, true);
+            self.settings.save();
+        }
+        self.show_page(parent);
+        self.subpage = None;
+        self.music_volume_open = false;
+        self.island_tool = Some(tool);
+        self.h.target = self.expanded_height();
+    }
+
+    pub fn open_transfer(&mut self) {
+        self.transfer.prepare();
+        self.open_island_tool(IslandTool::Transfer);
+    }
+    pub fn open_downloads(&mut self) { self.open_island_tool(IslandTool::Downloads); }
+    pub fn open_mixer(&mut self) { self.open_island_tool(IslandTool::Sound); }
+
+    fn tick_island_tools(&mut self) {
+        if !self.open || self.island_tool != Some(IslandTool::Sound) { self.mixer.sleep(); }
         self.downloads.tick(self.settings.browser_downloads);
-        for name in self.downloads.take_completed(){self.alert("下载完成",name,SHELF_PAGE,false);}
-        if self.downloads.ui(ctx, &mut self.settings.browser_downloads, &mut self.pending) {self.settings.save();}
+        for name in self.downloads.take_completed() { self.alert("下载完成", name, SHELF_PAGE, false); }
+        if self.transfer.tick() {
+            self.alert("隔空投送", "收到文件请求，点此查看", SHELF_PAGE, false);
+        }
     }
 
     pub fn open_recorder(&mut self) {
@@ -1702,6 +1735,7 @@ impl App {
     /// 带过渡地切到某页。`dir` > 0 表示内容从右侧进入。
     pub(crate) fn go(&mut self, page: usize, dir: f32) {
         if page == self.page || !self.settings.visible_pages[page] { return; }
+        self.island_tool = None;
         self.music_volume_open=false;
         self.subpage=None;
         // 连点：上一段过渡还没结束时，以当前页为起点重新开始，位移速度保留。
@@ -1865,6 +1899,13 @@ impl App {
     }
 
     pub(crate) fn expanded_height(&self)->f32 {
+        if let Some(tool) = self.island_tool {
+            return match tool {
+                IslandTool::Transfer => self.transfer.height(),
+                IslandTool::Downloads if !self.settings.browser_downloads => 116.0,
+                IslandTool::Downloads | IslandTool::Sound => 254.0,
+            };
+        }
         if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
     }
 
@@ -1881,6 +1922,7 @@ impl App {
         self.last_t = Some(env.t);
         self.t = env.t;
         if let Some(message) = self.screen_tools.poll() { self.say(&message); }
+        self.tick_island_tools();
         self.download_progress=self.downloads.progress();
         self.fullscreen_hidden=env.fullscreen_hidden;
         self.quota_tick();
@@ -1963,7 +2005,7 @@ impl App {
         });
         if !dropped.is_empty() && self.settings.visible_pages[3] {
             self.on_drop(dropped);
-            self.show_page(3);
+            if self.island_tool != Some(IslandTool::Transfer) { self.show_page(3); }
         } else if hovering_files && !self.drag_hot {
             self.drag_hot = true;
             if self.page != 3 {
@@ -1999,6 +2041,10 @@ impl App {
             }
             self.last_cursor = env.cursor;
         }
+        if self.island_tool.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
+            self.island_tool = None;
+            self.forced_open_until = self.t + 1.0;
+        }
         if self.music_volume_open && ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)) {
             self.music_volume_open=false;
         }
@@ -2017,7 +2063,7 @@ impl App {
                 let mail_list=self.page==5 && !self.mail.accounts.is_empty() && self.mail.open_uid.is_none() && self.mail_list_bounds().contains(cursor);
                 let music_volume=self.page==0 && (Rect::from_min_max(Pos2::new(354.0,106.0),Pos2::new(380.0,130.0)).contains(cursor)
                     || self.music_volume_open && crate::pages::MUSIC_VOLUME_RECT.contains(cursor));
-                if mail_reading || mail_list || music_volume {self.wheel_delta=0.0;}
+                if self.island_tool.is_some() || mail_reading || mail_list || music_volume {self.wheel_delta=0.0;}
                 else {
                     // 累积高精度滚轮的小幅输入；停顿或反向时丢弃上一段余量。
                     if self.t-self.wheel_at>0.18 || self.wheel_delta*scroll<0.0 {self.wheel_delta=0.0;}
@@ -2341,7 +2387,7 @@ impl App {
             page_scroll_area:self.page_scroll_area.map(rel),
             click_through: minimal_strip && !self.open && self.position_drag.is_none(),
             notice_hit:notice_shape.into_iter().chain(notice_details).chain(messenger_rect).chain(self.shelf_menu_rect).reduce(|a,b|a.union(b)).map(rel),
-            file_drop_zone:self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height())} else {Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0))})),
+            file_drop_zone:self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height())} else {Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,if self.island_tool==Some(IslandTool::Transfer) && self.open {self.expanded_height()}else{96.0}))})),
             expanded: self.open,
             editing: self.is_editing(),
             animating,
@@ -3176,6 +3222,10 @@ impl App {
     // 面板主体：页标题 + 页面（带切页过渡）+ 翻页箭头 + 页码豆
     // ---------------------------------------------------------------
     fn panel_body(&mut self, c: &Card, env: &Env, cmds: &mut Vec<Cmd>) -> bool {
+        if let Some(tool) = self.island_tool {
+            self.draw_island_tool(c, tool, cmds);
+            return false;
+        }
         let settings=c.hit(380.0,4.0,28.0,28.0,"page-settings").on_hover_text(format!("打开{}设置窗口",PAGE_NAMES[self.page]));
         let (hover,press)=c.hover_t(&settings);
         c.circle(394.0,18.0,13.0,Color32::from_white_alpha((hover*24.0) as u8));
@@ -3217,6 +3267,43 @@ impl App {
         self.nav(c);
         if self.page==0 && c.live {self.draw_music_volume(c,cmds);}
         in_tx
+    }
+
+    fn draw_island_tool(&mut self, c: &Card, tool: IslandTool, cmds: &mut Vec<Cmd>) {
+        let back = c.hit(6.0, 3.0, 30.0, 29.0, "tool-back").on_hover_text("返回");
+        let (hover, press) = c.hover_t(&back);
+        paint::chevron(c, 20.0, 18.0, -1.0, hover, press);
+        c.text(37.0,25.0,tool.title(),size::TITLE,W::Bold,theme::WHITE,H::Left);
+        if back.clicked() { self.island_tool = None; return; }
+        let bounds = c.rect(18.0, 39.0, PW - 36.0, self.expanded_height() - 58.0);
+        let mut ui = egui::Ui::new(c.ui.ctx().clone(),egui::Id::new(("island-tool", tool, c.live)),
+            egui::UiBuilder::new().max_rect(bounds).layer_id(c.painter.layer_id()).style(c.ui.style().clone()));
+        ui.set_clip_rect(bounds.intersect(c.painter.clip_rect()));
+        ui.set_opacity(c.painter.opacity());
+        if !c.live { ui.disable(); }
+        ui.spacing_mut().scroll.floating = false;
+        ui.spacing_mut().scroll.bar_width = 4.0;
+        ui.spacing_mut().item_spacing = egui::vec2(7.0,5.0);
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = Color32::from_rgb(58, 58, 62);
+        visuals.selection.stroke = egui::Stroke::new(1.0, theme::WHITE);
+        visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(210);
+        for (widget, fill) in [(&mut visuals.widgets.inactive, 46), (&mut visuals.widgets.hovered, 63), (&mut visuals.widgets.active, 76)] {
+            widget.bg_fill = Color32::from_gray(fill);
+            widget.weak_bg_fill = widget.bg_fill;
+            widget.fg_stroke.color = Color32::from_gray(235);
+            widget.corner_radius = egui::CornerRadius::same(6);
+        }
+        let scroll = egui::ScrollArea::vertical().id_salt(tool).max_height(bounds.height())
+            .auto_shrink([false, false]).show(&mut ui, |ui| match tool {
+                IslandTool::Sound => self.mixer.ui(ui),
+                IslandTool::Downloads => {
+                    if self.downloads.ui(ui, &mut self.settings.browser_downloads, cmds) { self.settings.save(); }
+                }
+                IslandTool::Transfer => self.transfer.ui(ui, &self.shelf.items, cmds),
+            });
+        if c.live { self.content_scroll = Some((scroll.id, scroll.state.offset.y)); }
     }
 
     fn page_title(&self, page: usize, c: &Card) {
@@ -3605,6 +3692,12 @@ impl App {
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {
         if !self.settings.visible_pages[3] || files.is_empty() { return; }
+        if self.island_tool == Some(IslandTool::Transfer) {
+            for path in files { self.transfer.add(path); }
+            self.drag_hot = false;
+            self.drag_saved = None;
+            return;
+        }
         self.drag_hot = false;
         self.drag_saved = None;
         if self.page != 3 {

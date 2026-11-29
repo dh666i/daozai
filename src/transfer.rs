@@ -1,4 +1,5 @@
 //! Short-lived, user-started LAN transfers with an optional native AirDrop companion.
+mod browser;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use eframe::egui;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -18,10 +19,6 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 const SESSION_TIME: Duration = Duration::from_secs(15 * 60);
 const MAX_UPLOAD: u64 = 2 * 1024 * 1024 * 1024;
-const WIRDROP_RELEASE: &str = "https://github.com/JungyoKim/WirDrop/releases/tag/v0.2.14";
-const WIRDROP_SETUP: &str =
-    "https://github.com/JungyoKim/WirDrop/releases/download/v0.2.14/WirDrop-Setup-0.2.14.exe";
-const WIRDROP_HASH: &str = "2dd6f24877e9071fbc8811d7ea2a808873ece1e95bcc0a40ebe3f64a6fa8e380";
 
 pub(crate) fn random_code() -> io::Result<String> {
     let mut bytes = [0; 24];
@@ -45,7 +42,7 @@ fn encode(s: &str) -> String {
         .collect::<String>()
         .replace('+', "%20")
 }
-fn known_downloads() -> PathBuf {
+pub(crate) fn known_downloads() -> PathBuf {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::{
@@ -67,7 +64,7 @@ fn known_downloads() -> PathBuf {
         .join("岛仔互传")
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -373,55 +370,6 @@ fn start(ip: Ipv4Addr, paths: Vec<PathBuf>, dest: PathBuf) -> Result<Session, St
     })
 }
 
-#[cfg(windows)]
-fn wirdrop_path() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::{core::w, Win32::System::Registry::*};
-    let key = w!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{CB92A120-402F-4DA5-886C-E97B51B04397}_is1"
-    );
-    let mut paths = Vec::new();
-    unsafe {
-        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            for flags in [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY] {
-                let mut v = [0u16; 1024];
-                let mut n = (v.len() * 2) as u32;
-                if RegGetValueW(
-                    hive,
-                    key,
-                    w!("InstallLocation"),
-                    RRF_RT_REG_SZ | flags,
-                    None,
-                    Some(v.as_mut_ptr().cast()),
-                    Some(&mut n),
-                )
-                .is_ok()
-                {
-                    let len = v.iter().position(|c| *c == 0).unwrap_or(v.len());
-                    paths.push(
-                        PathBuf::from(std::ffi::OsString::from_wide(&v[..len])).join("WirDrop.exe"),
-                    );
-                }
-            }
-        }
-    }
-    if let Some(p) = std::env::var_os("ProgramFiles") {
-        paths.push(PathBuf::from(p).join("WirDrop/WirDrop.exe"));
-    }
-    paths.into_iter().find(|p| p.is_absolute() && p.is_file())
-}
-#[cfg(not(windows))]
-fn wirdrop_path() -> Option<PathBuf> {
-    None
-}
-
-#[derive(Default)]
-struct Native {
-    program: Option<PathBuf>,
-    adapter: Option<&'static str>,
-    checked: Option<Instant>,
-}
-
 fn radio_name(instance: &str) -> Option<&'static str> {
     let id = instance.split('\\').nth(1)?;
     if id.eq_ignore_ascii_case("VID_2357&PID_012E") {
@@ -434,7 +382,7 @@ fn radio_name(instance: &str) -> Option<&'static str> {
 }
 
 #[cfg(windows)]
-fn attached_radio() -> Option<&'static str> {
+pub(crate) fn single_radio() -> Option<(String, bool)> {
     use windows::{
         core::w,
         Win32::{Devices::DeviceAndDriverInstallation::*, Foundation::HWND},
@@ -456,121 +404,47 @@ fn attached_radio() -> Option<&'static str> {
             if SetupDiEnumDeviceInfo(set, index, &mut data).is_err() {
                 break;
             }
-            if let Some(model) = crate::bt::instance_id(set, &data).and_then(|id| radio_name(&id)) {
-                radio = Some(model);
-                break;
+            if let Some(id) =
+                crate::bt::instance_id(set, &data).filter(|id| radio_name(id).is_some())
+            {
+                if radio.is_some() {
+                    radio = None;
+                    break;
+                }
+                let mut buf = [0u16; 128];
+                let raw =
+                    std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 2);
+                let bound = SetupDiGetDeviceRegistryPropertyW(
+                    set,
+                    &data,
+                    SPDRP_SERVICE,
+                    None,
+                    Some(raw),
+                    None,
+                )
+                .is_ok()
+                    && String::from_utf16_lossy(
+                        &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())],
+                    )
+                    .eq_ignore_ascii_case("WinUSB");
+                radio = Some((id, bound));
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
         radio
     }
 }
+#[cfg(windows)]
+pub(crate) fn attached_radio() -> Option<&'static str> {
+    single_radio().and_then(|(id, _)| radio_name(&id))
+}
 #[cfg(not(windows))]
 fn attached_radio() -> Option<&'static str> {
     None
 }
 
-impl Native {
-    fn refresh(&mut self) {
-        self.program = wirdrop_path();
-        self.adapter = attached_radio();
-        self.checked = Some(Instant::now());
-    }
-}
-
-#[cfg(windows)]
-fn run_setup(file: tempfile::NamedTempFile) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{
-        core::{w, PCWSTR},
-        Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{WaitForSingleObject, INFINITE},
-            UI::{
-                Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
-                WindowsAndMessaging::SW_SHOWNORMAL,
-            },
-        },
-    };
-    let path = file.into_temp_path();
-    let wide = path
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect::<Vec<_>>();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(wide.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| format!("安装程序未启动：{e}"))?;
-    let handle = info.hProcess.0 as usize;
-    thread::spawn(move || {
-        unsafe {
-            let process = windows::Win32::Foundation::HANDLE(handle as *mut _);
-            if !process.is_invalid() {
-                let _ = WaitForSingleObject(process, INFINITE);
-                let _ = CloseHandle(process);
-            }
-        }
-        drop(path);
-    });
-    Ok(())
-}
-#[cfg(not(windows))]
-fn run_setup(_: tempfile::NamedTempFile) -> Result<(), String> {
-    Err("需要 Windows".into())
-}
-
-fn get_wirdrop() -> Result<tempfile::NamedTempFile, String> {
-    let reply = crate::updates::github_agent(Duration::from_secs(90))?
-        .get(WIRDROP_SETUP)
-        .call()
-        .map_err(|e| format!("组件下载失败：{e}"))?;
-    if !reply.get_url().starts_with("https://") {
-        return Err("下载连接无效".into());
-    }
-    let mut file = tempfile::Builder::new()
-        .prefix("Daozai-WirDrop-")
-        .suffix(".exe")
-        .tempfile()
-        .map_err(|e| e.to_string())?;
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut total = 0u64;
-    let mut source = reply.into_reader();
-    let mut buffer = [0u8; 32768];
-    loop {
-        let n = source.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        if total > 8 * 1024 * 1024 {
-            return Err("组件大小异常".into());
-        }
-        hash.update(&buffer[..n]);
-        file.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
-    }
-    if hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()
-        != WIRDROP_HASH
-    {
-        return Err("组件校验失败".into());
-    }
-    file.flush().map_err(|e| e.to_string())?;
-    Ok(file)
-}
-
 #[derive(Default)]
 pub(crate) struct Transfer {
-    pub open: bool,
     session: Option<Session>,
     files: Vec<PathBuf>,
     networks: Vec<(String, Ipv4Addr)>,
@@ -578,142 +452,235 @@ pub(crate) struct Transfer {
     texture: Option<egui::TextureHandle>,
     message: String,
     native: bool,
-    download: Option<mpsc::Receiver<Result<tempfile::NamedTempFile, String>>>,
-    setup: Option<tempfile::NamedTempFile>,
-    radio: Native,
+    shelf_picker: bool,
+    browser: Option<browser::Browser>,
+    network_picker: bool,
+    radio: Option<&'static str>,
+    checked: Option<Instant>,
     destination: PathBuf,
+    air: crate::airdrop::AirDrop,
 }
 impl Transfer {
-    pub fn show(&mut self, path: Option<PathBuf>) {
-        if !self.open {
-            self.networks = interfaces();
-            self.selected = 0;
-            self.destination = known_downloads();
-            self.radio.checked = None;
+    pub(crate) fn height(&self) -> f32 {
+        if self.native && self.radio.is_none() && !self.air.running() {
+            return 174.0;
         }
-        self.open = true;
-        if let Some(p) = path {
-            self.add(p);
+        if self.native
+            || self.browser.is_some()
+            || self.shelf_picker
+            || self.network_picker
+            || self.session.is_some()
+            || !self.files.is_empty()
+        {
+            254.0
+        } else {
+            174.0
         }
     }
-    fn add(&mut self, p: PathBuf) {
-        if self.session.is_some() {
-            self.message = "结束当前分享后可更换文件".into();
+
+    pub(crate) fn prepare(&mut self) {
+        if self.networks.is_empty() {
+            self.networks = interfaces();
+        }
+        if self.destination.as_os_str().is_empty() {
+            self.destination = known_downloads();
+        }
+        self.checked = None;
+    }
+    pub(crate) fn show_native(&mut self) {
+        self.native = true;
+    }
+    pub(crate) fn add(&mut self, path: PathBuf) {
+        if self.session.is_some() && !self.native {
+            self.message = "结束分享后可更换文件".into();
             return;
         }
-        if !p.is_file() {
+        if !path.is_file() {
             self.message = "请选择文件，文件夹可先压缩".into();
             return;
         }
-        if !self.files.contains(&p) {
-            self.files.push(p);
+        if !self.files.contains(&path) {
+            self.files.push(path);
         }
     }
-    fn native_action(&mut self, args: &[&str], paths: &[PathBuf]) {
-        let Some(exe) = &self.radio.program else {
-            self.message = "未找到 WirDrop".into();
-            return;
-        };
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(args).args(paths);
-        match cmd.spawn() {
-            Ok(_) => self.message = "已交给 WirDrop".into(),
-            Err(e) => self.message = e.to_string(),
+    pub(crate) fn tick(&mut self) -> bool {
+        if let Some(s) = &self.session {
+            while let Ok(event) = s.events.try_recv() {
+                self.message = event;
+            }
+            if s.stop.load(Ordering::Acquire) || Instant::now() >= s.expires {
+                self.session = None;
+                self.texture = None;
+            }
         }
+        self.air.tick()
     }
-    pub fn ui(&mut self, ctx: &egui::Context) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| Instant::now() >= s.expires)
-        {
-            self.session = None;
-            self.texture = None;
-            self.message = "连接已过期".into();
-        }
-        if !self.open {
+    fn file_list(&mut self, ui: &mut egui::Ui, shelf: &[PathBuf]) {
+        if let Some(browser) = &mut self.browser {
+            if browser.ui(ui, &mut self.files) {
+                self.browser = None;
+            }
             return;
         }
-        let mut close = false;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("daozai-file-transfer"),egui::ViewportBuilder::default().with_icon(crate::theme::app_icon()).with_title("文件互传 · 岛仔").with_inner_size([525.,480.]).with_min_inner_size([410.,360.]),|ctx,_|{
-            close=ctx.input(|i|i.viewport().close_requested());
-            for path in ctx.input(|i|i.raw.dropped_files.iter().filter_map(|f|f.path.clone()).collect::<Vec<_>>()){self.add(path);}
-            egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16)).show(ctx,|ui|{
-                crate::extras::settings_apply_style(ui);
-                egui::ScrollArea::vertical().show(ui,|ui|{
-                ui.horizontal(|ui|{ui.selectable_value(&mut self.native,false,"扫码互传");ui.selectable_value(&mut self.native,true,"隔空投送");});
-                ui.separator();
-                if self.session.is_none(){
-                    #[cfg(windows)]
-                    if ui.button("选择文件…").clicked(){
-                        match crate::system::pick_files_for("选择要发送的文件",true){Ok(files)=>for p in files{self.add(p)},Err(e)=>self.message=e.to_string()}
-                    }
-                    let mut remove=None;
-                    for (i,f) in self.files.iter().enumerate(){ui.horizontal(|ui|{ui.label(f.file_name().unwrap_or_default().to_string_lossy().as_ref());
-                        if ui.small_button("移除").clicked(){remove=Some(i);}
-                    });}
-                    if let Some(i)=remove{self.files.remove(i);}
-                }
-                if self.native{
-                    if self.radio.checked.is_none_or(|t|t.elapsed()>=Duration::from_secs(5)){self.radio.refresh();}
-                    ui.horizontal_wrapped(|ui|{
-                        ui.strong(self.radio.adapter.unwrap_or("未检测到兼容的 USB 无线网卡"));
-                        if ui.small_button("重新检测").clicked(){self.radio.refresh();}
-                    });
-                    ui.small("Windows 11 · 需开启蓝牙 · ipTIME BE6500UA 或 TP-Link Archer T3U Nano");
-                    if self.radio.program.is_some(){
-                        if ui.add_enabled(self.radio.adapter.is_some() && !self.files.is_empty(),egui::Button::new("发送到附近的 Apple 设备…")).clicked(){self.native_action(&["--pick"],&self.files.clone());}
-                        if ui.button("接收和设备设置…").clicked(){self.native_action(&["--settings"],&[]);}
-                    }else{
-                        if ui.add_enabled(self.download.is_none() && self.setup.is_none(),egui::Button::new("获取 WirDrop 组件")).clicked(){
-                            let (tx,rx)=mpsc::channel();self.download=Some(rx);self.message="正在下载官方组件…".into();
-                            thread::spawn(move||{let _=tx.send(get_wirdrop());});
-                        }
-                        if let Some(rx)=&self.download { if let Ok(value)=rx.try_recv(){self.download=None;match value{Ok(file)=>{self.setup=Some(file);self.message="组件校验通过".into()},Err(e)=>self.message=e}} }
-                        if self.download.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
-                        if self.setup.is_some() && ui.button("运行 WirDrop 安装程序…").clicked(){
-                            if let Some(f)=self.setup.take(){self.message=match run_setup(f){
-                                Ok(())=>"安装程序已打开".into(),Err(e)=>e};self.radio.checked=None;}
-                        }
-                        ui.hyperlink_to("兼容硬件与组件说明",WIRDROP_RELEASE);
-                    }
-                }else if let Some(s)=&self.session{
-                    if self.texture.is_none(){self.texture=Some(ctx.load_texture("transfer-session-code",s.qr.clone(),egui::TextureOptions::NEAREST));}
-                    let tex=self.texture.as_ref().unwrap();
-                    ui.image((tex.id(),egui::Vec2::splat((s.qr.size[0]*4) as f32)));
-                    ui.label(format!("同一局域网 · 剩余 {} 分钟",s.expires.saturating_duration_since(Instant::now()).as_secs().div_ceil(60)));
-                    ui.horizontal(|ui|{
-                        if ui.button("复制连接").clicked(){ctx.copy_text(s.url.clone());}
-                        if ui.button("结束分享").clicked(){s.stop.store(true,Ordering::Release);}
-                    });
-                    while let Ok(event)=s.events.try_recv(){self.message=event;}
-                    if s.stop.load(Ordering::Acquire){self.session=None;self.texture=None;}
-                    ctx.request_repaint_after(Duration::from_secs(1));
-                }else{
-                    ui.label("局域网地址");
-                    egui::ComboBox::from_id_salt("transfer-iface").selected_text(self.networks.get(self.selected).map(|(_,ip)|ip.to_string()).unwrap_or_else(||"无可用网络".into())).show_ui(ui,|ui|{
-                        for (i,(name,ip)) in self.networks.iter().enumerate(){ui.selectable_value(&mut self.selected,i,format!("{name} · {ip}"));}
-                    });
-                    ui.horizontal(|ui|{
-                        if ui.add_enabled(!self.networks.is_empty(),egui::Button::new("开始扫码互传")).clicked(){
-                            match start(self.networks[self.selected].1,self.files.clone(),self.destination.clone()){
-                                Ok(s)=>{self.session=Some(s);self.message.clear();},Err(e)=>self.message=e
-                            }
-                        }
-                        if ui.button("刷新网络").clicked(){self.networks=interfaces();self.selected=0;}
-                    });
-                }
-                if let Some(s)=self.session.as_ref().filter(|_|self.native){
-                    if ui.button("结束正在进行的扫码分享").clicked(){s.stop.store(true,Ordering::Release);self.session=None;self.texture=None;}
-                }
-                if !self.message.is_empty(){ui.label(&self.message);}
-                if self.destination.is_dir() && ui.button("打开接收目录").clicked(){
-                    #[cfg(windows)] {let _=crate::child_process::spawn(std::process::Command::new("explorer.exe").arg(&self.destination));}
-                }
-            });});
+        ui.horizontal(|ui| {
+            ui.strong(format!("待发送 · {}", self.files.len()));
+            if ui
+                .selectable_label(self.shelf_picker, "从置物架选")
+                .clicked()
+            {
+                self.shelf_picker = !self.shelf_picker;
+            }
+            if ui.small_button("浏览文件").clicked() {
+                let dir = self
+                    .destination
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .map(Path::to_owned)
+                    .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                    .unwrap_or_default();
+                self.browser = Some(browser::Browser::new(dir));
+            }
         });
-        if close {
-            *self = Self::default();
+        if self.shelf_picker {
+            if shelf.is_empty() {
+                ui.weak("置物架为空，可以拖入文件");
+            }
+            for path in shelf.iter().filter(|p| p.is_file()) {
+                let mut selected = self.files.contains(path);
+                if ui
+                    .checkbox(
+                        &mut selected,
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                    )
+                    .changed()
+                {
+                    if selected {
+                        self.add(path.clone());
+                    } else {
+                        self.files.retain(|p| p != path);
+                    }
+                }
+            }
+        } else {
+            if self.files.is_empty() {
+                ui.weak("拖入文件");
+            }
+            self.files.retain(|p| {
+                ui.horizontal(|ui| {
+                    let remove = ui.small_button("×").on_hover_text("移除文件").clicked();
+                    ui.add(
+                        egui::Label::new(p.file_name().unwrap_or_default().to_string_lossy())
+                            .truncate(),
+                    );
+                    !remove
+                })
+                .inner
+            });
+        }
+    }
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        shelf: &[PathBuf],
+        cmds: &mut Vec<crate::app::Cmd>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.native, false, "扫码互传");
+            ui.selectable_value(&mut self.native, true, "隔空投送");
+            if self.destination.is_dir() && ui.small_button("收件目录").clicked() {
+                cmds.push(crate::app::Cmd::Open(self.destination.clone()));
+            }
+        });
+        ui.separator();
+        if self.native {
+            if self
+                .checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+            {
+                self.radio = attached_radio();
+                self.checked = Some(Instant::now());
+            }
+            self.air.ui(ui, self.radio, &self.files);
+            if self.radio.is_some() {
+                self.file_list(ui, shelf);
+            }
+        } else if let Some(s) = &self.session {
+            let tex = self.texture.get_or_insert_with(|| {
+                ui.ctx().load_texture(
+                    "transfer-session-code",
+                    s.qr.clone(),
+                    egui::TextureOptions::NEAREST,
+                )
+            });
+            ui.horizontal(|ui| {
+                let size = s.qr.size[0] as f32 * (132.0 / s.qr.size[0] as f32).floor().max(1.0);
+                ui.image((tex.id(), egui::Vec2::splat(size)));
+                ui.vertical(|ui| {
+                    ui.strong("分享中");
+                    ui.label(format!(
+                        "剩余 {} 分钟",
+                        s.expires
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .div_ceil(60)
+                    ));
+                    if ui.button("复制链接").clicked() {
+                        ui.ctx().copy_text(s.url.clone());
+                    }
+                    if ui.button("结束分享").clicked() {
+                        s.stop.store(true, Ordering::Release);
+                    }
+                });
+            });
+        } else {
+            let selected = self
+                .networks
+                .get(self.selected)
+                .map(|(_, addr)| addr.to_string())
+                .unwrap_or_else(|| "无可用网络".into());
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.networks.is_empty(), egui::Button::new("开始扫码互传"))
+                    .clicked()
+                {
+                    match start(
+                        self.networks[self.selected].1,
+                        self.files.clone(),
+                        self.destination.clone(),
+                    ) {
+                        Ok(session) => {
+                            self.session = Some(session);
+                            self.message.clear();
+                        }
+                        Err(e) => self.message = e,
+                    }
+                }
+                if ui
+                    .selectable_label(self.network_picker, selected)
+                    .on_hover_text("选择局域网地址")
+                    .clicked()
+                {
+                    self.network_picker = !self.network_picker;
+                }
+            });
+            if self.network_picker {
+                for (i, (name, addr)) in self.networks.iter().enumerate() {
+                    if ui
+                        .selectable_value(&mut self.selected, i, format!("{name} · {addr}"))
+                        .clicked()
+                    {
+                        self.network_picker = false;
+                    }
+                }
+                if ui.small_button("刷新网络").clicked() {
+                    self.networks = interfaces();
+                    self.selected = 0;
+                }
+            }
+            self.file_list(ui, shelf);
+        }
+        if !self.message.is_empty() {
+            ui.small(&self.message);
         }
     }
 }
@@ -746,16 +713,7 @@ mod tests {
         assert!(radio_name(r"USB\VID_2357&PID_012E&MI_01\SAMPLE").is_none());
         assert!(radio_name(r"PCI\VEN_17CB&DEV_1107\SAMPLE").is_none());
     }
-    #[test]
-    #[ignore = "checks the official companion installer without running it"]
-    fn actual_wirdrop_download() {
-        let f = get_wirdrop().unwrap();
-        assert_eq!(f.as_file().metadata().unwrap().len(), 7_098_822);
-        println!(
-            "Official installer checksum verified. Compatible USB adapter: {:?}",
-            attached_radio()
-        );
-    }
+
     #[test]
     #[ignore = "requires Python Playwright with WebKit; exercises the mobile transfer page"]
     fn mobile_webkit_transfers_files_both_ways() {

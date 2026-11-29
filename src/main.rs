@@ -835,7 +835,7 @@ impl eframe::App for Shell {
         #[cfg(not(windows))] let autostart = false;
         self.app.settings_ui(ctx, autostart);
         self.app.mail_reader_ui(ctx);
-        self.app.desktop_tools_ui(ctx);
+
         // 翻页以帧起点为准，扣掉本帧已花的时间；入口处的限帧仍然生效。
         #[cfg(windows)] let repaint_after=if self.hidden {Duration::from_secs(1)}
             else if out.animating || out.interactive_transition {out.repaint_after.saturating_sub(self.frame_at.elapsed())}
@@ -1068,6 +1068,11 @@ mod open_path_tests {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--airdrop-host")) {
+        let args=std::env::args().skip(2).collect::<Vec<_>>();
+        return if daozai::airdrop::host_entry(&args).is_ok(){std::process::ExitCode::SUCCESS}else{std::process::ExitCode::FAILURE};
+    }
     diagnostics::install();
     // 收集诊断：在单实例检查、创建窗口和初始化显卡之前处理，岛仔启动即崩溃、卡死时也能用。
     #[cfg(windows)]
