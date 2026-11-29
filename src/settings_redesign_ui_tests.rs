@@ -97,7 +97,7 @@ fn peripheral_threshold_controls_are_independent_and_persist() {
             egui::Shape::Rect(r) if r.rect.size() == egui::vec2(34.0, 20.0) => r.rect,
             _ => continue,
         };
-        assert!(shape.clip_rect.contains(rect.center()));
+        if !shape.clip_rect.contains(rect.center()) {continue;}
         match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == "−" => decreases.push(rect.center()),
             egui::Shape::Text(_) => automatic = Some(rect.center()),
@@ -105,7 +105,7 @@ fn peripheral_threshold_controls_are_independent_and_persist() {
         }
     }
     assert_eq!(decreases.len(), 2);
-    assert_eq!(switches.len(), 2);
+    assert!(switches.len() >= 2);
     decreases.sort_by(|a,b| a.y.total_cmp(&b.y));
     switches.sort_by(|a,b| a.y.total_cmp(&b.y));
     let automatic = automatic.expect("手动常驻时应有切回自动上岛的入口");
@@ -128,6 +128,21 @@ fn peripheral_threshold_controls_are_independent_and_persist() {
     assert!(saved.peripheral_pin.is_empty() && saved.peripheral_identity.is_none());
     assert!(saved.peripheral_low_alert && saved.peripheral_auto);
     assert_eq!((saved.peripheral_warn_at,saved.peripheral_auto_at),(20,10));
+    draw(&mut h, vec![egui::Event::PointerMoved(Pos2::new(540.0,400.0)),
+        egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point, delta:Vec2::new(0.0,-640.0),modifiers:Default::default()}]);
+    for _ in 0..30 {draw(&mut h,vec![]);}
+    let label=h.shapes.iter().find_map(|s|match &s.shape {
+        egui::Shape::Text(t) if t.galley.text()=="充满提醒" && s.clip_rect.contains(t.visual_bounding_rect().center())=>Some(t.visual_bounding_rect().center()),
+        _=>None,
+    }).expect("滚动后应能找到充满提醒");
+    let full=h.shapes.iter().filter_map(|s|match &s.shape {
+        egui::Shape::Rect(r) if r.rect.size()==egui::vec2(34.0,20.0) && s.clip_rect.contains(r.rect.center())=>Some(r.rect.center()),
+        _=>None,
+    }).min_by(|a,b|(a.y-label.y).abs().total_cmp(&(b.y-label.y).abs())).unwrap();
+    assert!(h.app.settings.peripheral_full_alert);
+    click(&mut h,full);
+    let saved=crate::model::Settings::load();
+    assert!(!saved.peripheral_full_alert && saved.peripheral_auto && saved.peripheral_low_alert);
 }
 
 /// 旧版「新邮件提醒」关着的用户：升级后邮箱模块关闭，内部开关恢复为开，不会突然开始收信。

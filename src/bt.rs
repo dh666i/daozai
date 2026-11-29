@@ -476,7 +476,7 @@ fn read_batteries(devices: &[String]) -> HashMap<String, Reading> {
 }
 
 #[cfg(windows)]
-unsafe fn instance_id(
+pub(crate) unsafe fn instance_id(
     set: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
     data: &windows::Win32::Devices::DeviceAndDriverInstallation::SP_DEVINFO_DATA,
 ) -> Option<String> {

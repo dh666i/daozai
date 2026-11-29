@@ -487,7 +487,7 @@ unsafe fn visible_avoidance_rect(hwnd:HWND)->Option<RECT> {
     Some(rect)
 }
 
-unsafe fn process_image_path(pid:u32)->Option<String> {
+pub(crate) unsafe fn process_image_path(pid:u32)->Option<String> {
     let process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?;
     let mut path=vec![0u16;32768];let mut length=path.len() as u32;
     let result=QueryFullProcessImageNameW(process,PROCESS_NAME_WIN32,PWSTR(path.as_mut_ptr()),&mut length);

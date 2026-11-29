@@ -221,7 +221,7 @@ fn draw_gauge(c: &Card, device: &Device, state: PowerState, cx: f32, cy: f32, ra
     });
 }
 
-fn draw_device(c: &Card, device: &Device, y: f32, large: bool, unavailable: bool, pinned: &mut String, light: bool) -> bool {
+fn draw_device(c: &Card, device: &Device, y: f32, large: bool, unavailable: bool, pinned: &mut String, light: bool, estimate: Option<String>) -> bool {
     let (cx, radius, x, title_size, number_size, line_gap) = if large {
         (72.0, 24.0, 109.0, 15.0, 21.0, 10.0)
     } else {
@@ -243,7 +243,9 @@ fn draw_device(c: &Card, device: &Device, y: f32, large: bool, unavailable: bool
         }
         c.centered_text(value_right, value_y, &value, number_size, W::Semibold, tint(state), H::Right);
     });
-    let detail = format!("{} · {}", transport_name(device), if unavailable { "暂时无法读取" } else { status(device, state) });
+    let mut detail = format!("{} · {}", transport_name(device), if unavailable { "暂时无法读取" } else { status(device, state) });
+    if let Some(estimate)=estimate {detail.push_str(" · ");detail.push_str(&estimate);}
+    let detail=c.fit(&detail,if large {11.5}else{10.0}, W::Regular, if large {245.0}else{214.0});
     c.centered_text(
         x,
         y + line_gap,
@@ -340,7 +342,7 @@ impl Panel {
             if row > 0 {
                 c.seg((45.0, top + step / 2.0), (374.0, top + step / 2.0), 1.0, theme::TRACK);
             }
-            pin_changed |= draw_device(c, device, top + row as f32 * step, large, self.is_unavailable(&device.id), pinned, light_skin(skin));
+            pin_changed |= draw_device(c, device, top + row as f32 * step, large, self.is_unavailable(&device.id), pinned, light_skin(skin), self.history.label(device));
         }
         if let Some(error) = self.error.as_deref() {
             c.centered_text(45.0, 113.0, "部分外设读取失败", 10.0, W::Regular, theme::DIM, H::Left);

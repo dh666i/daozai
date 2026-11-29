@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>岛仔 · 文件互传</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.55 system-ui,sans-serif}
+body{max-width:38rem;margin:0 auto;padding:1.5rem;color:CanvasText;background:Canvas}
+h1{font-size:1.55rem;margin:1rem 0 1.75rem}h2{font-size:1.05rem}
+section{padding:1rem 0;border-top:1px solid GrayText}ul{padding-left:1.2rem;overflow-wrap:anywhere}
+input,button{max-width:100%;font:inherit}button{margin:.7rem 0;padding:.3rem 1rem}output{display:block;overflow-wrap:anywhere}
+</style><h1>岛仔 · 文件互传</h1>
+<section id="receive"><h2>从电脑下载</h2><ul><!--FILES--></ul></section>
+<section><h2>发送到电脑</h2><input type="file" id="files" multiple><br><button id="upload">发送文件</button><output id="state" aria-live="polite"></output></section>
+<script>
+const files=document.querySelector('#files'),button=document.querySelector('#upload'),statusBox=document.querySelector('#state');
+if(!document.querySelector('li'))document.querySelector('#receive').hidden=true;
+button.onclick=async()=>{
+ const chosen=Array.from(files.files);if(!chosen.length){statusBox.textContent='请选择文件';return}
+ button.disabled=true;let sent=0;
+ try{
+  for(const file of chosen){
+   statusBox.textContent='正在发送 '+file.name;
+   const reply=await fetch('upload?name='+encodeURIComponent(file.name),{method:'POST',body:file});
+   if(!reply.ok)throw Error(file.name+'：'+(await reply.text()||reply.status));sent++;
+  }
+  files.value='';statusBox.textContent='已送达电脑，共 '+sent+' 个文件';
+ }catch(e){statusBox.textContent='已送达 '+sent+' 个，'+e.message}finally{button.disabled=false}
+};
+</script></html>

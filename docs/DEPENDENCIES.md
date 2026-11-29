@@ -4,6 +4,8 @@
 
 ## 屏幕工具
 
+局域网互传通过 tiny_http 提供临时 HTTP 服务，用 if-addrs 枚举网卡，用 qrcode 生成二维码。浏览器扩展使用 Chrome / Edge 的 Downloads API。原生隔空投送采用独立安装的 [WirDrop v0.2.14](https://github.com/JungyoKim/WirDrop/releases/tag/v0.2.14)，岛仔通过其 Windows 桌面命令行接口交付文件及打开接收设置。WirDrop 的源代码、网卡组件及固件遵循该项目的各自许可。
+
 - **录屏**使用 [ScreenRecorderLib 7.0.1](https://www.nuget.org/packages/ScreenRecorderLib/7.0.1) 和 Windows Media Foundation。打包脚本校验 NuGet 包 SHA-256，并在录屏助手目录附带 `ScreenRecorderLib-LICENSE.txt`。
 - **录屏运行库**中的 Microsoft Visual C++ DLL 来自 Visual Studio Build Tools 的 x64 可再发行文件，保留微软的版权及再分发条款。[Microsoft 分发说明](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files)
 - **截图工具**调用 Windows OCR 和本机 [rqrr](https://crates.io/crates/rqrr/0.10.1) 二维码解码器。rqrr 的 Rust 实现采用 MIT 或 Apache-2.0，源自 quirc 的部分采用 ISC。对应版权及许可随发布包提供。

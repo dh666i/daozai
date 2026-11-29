@@ -553,7 +553,15 @@ impl App {
             }else{
                 let label=if is_focus{"开始"}else if is_power{"知道了"}else{"查看"};
                 if notice_button(&nc,257.0,12.0,60.0,label,"notice-action"){
-                    self.notice=None;if is_power{return;}if is_focus{self.pomo.running=true;}else if a.page<6{
+                    self.notice=None;
+                    if a.source==AlertSource::Internal {
+                        match a.title.as_str(){
+                            "下载完成"=>{self.open_downloads();return;}
+                            "外设已充满"|"外设电量低"=>{self.show_page(crate::app::PERIPHERALS_PAGE);return;}
+                            _=>{}
+                        }
+                    }
+                    if is_power{return;}if is_focus{self.pomo.running=true;}else if a.page<6{
                         self.show_page(a.page);
                         if a.page==4 {
                             let order=self.todos.display_order(&self.today);
@@ -1561,6 +1569,7 @@ impl App {
                         }));
                         settings_label(ui,"设备读数");
                         settings_card(ui,|ui|{
+                            setting_row(ui,"充满提醒","设备充至 100% 时提醒一次",&mut self.settings.peripheral_full_alert);
                             ui.label("蓝牙设备可提供电量，部分设备也会报告充电状态。");
                             ui.label("支持的 ROG 接收器和 USB 设备可直接读取电量。");
                         });

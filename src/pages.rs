@@ -127,6 +127,9 @@ impl App {
             (response,c.scaled(x,y,1.0-0.1*pressed))
         };
         let (lyrics_button,lyrics_card)=btn(74.0,26.0,"m-lyr");
+        let (mixer_button, mixer_card)=capsule(c,98.0,108.0,43.0,20.0,"m-device-mixer",theme::BTN,theme::BTN_HOVER);
+        mixer_card.centered_text(119.5,118.0,"声音",10.0,W::Semibold,theme::WHITE,H::Center);
+        if mixer_button.on_hover_text("播放设备和应用音量").clicked(){self.open_mixer();}
         lyrics_card.text(74.0,y+5.0,"词",14.0,W::Semibold,if !has {ic}else if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
         let (previous,previous_card)=btn(162.0,30.0,"m-prev");
         paint::skip(&previous_card,162.0,y,-1.0,ic);
@@ -667,6 +670,11 @@ impl App {
             self.page_clipboard(c, env, cmds);
             return;
         }
+        for (x,label) in [(43.0,"互传"),(89.0,"下载")]{
+            let (r,b)=capsule(c,x,108.0,42.0,19.0,label,theme::BTN,theme::BTN_HOVER);
+            b.centered_text(x+21.0,117.5,label,10.0,W::Semibold,theme::WHITE,H::Center);
+            if r.clicked(){if label=="互传"{self.open_transfer()}else{self.open_downloads()}}
+        }
         c.text(344.0,23.0,"添加",size::SMALL,W::Regular,theme::GRAY,H::Right);
         if c.hit(311.0,8.0,38.0,22.0,"shelf-add").on_hover_text("从电脑选择文件").clicked(){cmds.push(Cmd::AddFiles);}
         if n>5 {c.text(209.5,121.0,&format!("{}–{} / {n} · 滚轮查看",self.shelf_first+1,(self.shelf_first+5).min(n)),10.5,W::Regular,theme::DIM,H::Center);}
@@ -704,10 +712,10 @@ impl App {
             let a = 1.0 - drag;
             if a > 0.0 {
                 let ec = body.faded(a);
-                ec.dashed(42.0, 32.0, 335.0, 91.0, 12.0, 1.2, Color32::from_gray(70), 0.0);
-                paint::tray(&ec, 209.5, 60.0, 28.0, 0.0, Color32::from_gray(200), Color32::from_gray(80));
-                ec.text(209.5, 93.0, "把文件拖到这儿", 12.0, W::Semibold, theme::WHITE, H::Center);
-                ec.text(209.5, 108.0, "只记位置，不复制文件 · 点一下打开", size::TINY, W::Regular, theme::GRAY, H::Center);
+                ec.dashed(42.0, 32.0, 335.0, 71.0, 12.0, 1.2, Color32::from_gray(70), 0.0);
+                paint::tray(&ec, 209.5, 53.0, 24.0, 0.0, Color32::from_gray(200), Color32::from_gray(80));
+                ec.text(209.5, 81.0, "把文件拖到这儿", 12.0, W::Semibold, theme::WHITE, H::Center);
+                ec.text(209.5, 96.0, "只记位置，不复制文件 · 点一下打开", size::TINY, W::Regular, theme::GRAY, H::Center);
             }
         } else {
             self.shelf_row(&body, cmds);
@@ -773,6 +781,7 @@ impl App {
             r.context_menu(|ui|{
                 if ui.button("打开").clicked(){if p.exists(){cmds.push(Cmd::Open(p.clone()));}ui.close_menu();}
                 if ui.button("在文件夹中显示").clicked(){cmds.push(Cmd::Reveal(p.clone()));ui.close_menu();}
+                if ui.button("发送到手机…").clicked(){self.transfer.show(Some(p.clone()));ui.close_menu();}
                 if ui.button("复制完整路径").clicked(){cmds.push(Cmd::Copy(p.display().to_string()));ui.close_menu();}
                 if ui.button("从置物架移除").clicked(){delete=true;ui.close_menu();}
                 self.shelf_menu_rect=Some(egui::Frame::menu(ui.style()).widget_rect(ui.min_rect()));

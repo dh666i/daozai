@@ -7,6 +7,7 @@ use std::time::Duration;
 #[cfg(windows)]
 mod rog;
 pub(crate) mod ui;
+mod runtime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Transport { Bluetooth, Wireless24, Usb }
@@ -80,6 +81,7 @@ struct Thresholds {
 
 #[derive(Default)]
 pub(crate) struct Panel {
+    history: runtime::History,
     devices: Vec<Device>,
     unavailable_id: Option<String>,
     bluetooth: Vec<Device>,
@@ -262,6 +264,11 @@ impl crate::app::App {
             self.settings.save();
         }
         if enabled {
+            for name in self.peripherals.history.poll(&self.peripherals.devices, chrono::Utc::now().timestamp()) {
+                if self.settings.peripheral_full_alert {
+                    self.alert("外设已充满", format!("{name} · 100%"), crate::app::PERIPHERALS_PAGE, true);
+                }
+            }
             for message in self.peripherals.update_low_power(&self.settings) {
                 self.alert("外设电量低", message, crate::app::PERIPHERALS_PAGE, true);
             }

@@ -250,6 +250,9 @@ impl Shell {
                 Event::OpenSettings=>self.app.open_settings(),
                 Event::OpenCalendar=>self.app.open_calendar(None),
                 Event::OpenRecorder=>self.app.open_recorder(),
+                Event::OpenTransfer=>self.app.open_transfer(),
+                Event::OpenMixer=>self.app.open_mixer(),
+                Event::OpenDownloads=>self.app.open_downloads(),
                 Event::TogglePet => {
                     self.app.set_pet(!self.app.settings.pet);
                     self.app.say(if self.app.settings.pet { "吉祥物已打开" } else { "吉祥物已关闭" });
@@ -832,6 +835,7 @@ impl eframe::App for Shell {
         #[cfg(not(windows))] let autostart = false;
         self.app.settings_ui(ctx, autostart);
         self.app.mail_reader_ui(ctx);
+        self.app.desktop_tools_ui(ctx);
         // 翻页以帧起点为准，扣掉本帧已花的时间；入口处的限帧仍然生效。
         #[cfg(windows)] let repaint_after=if self.hidden {Duration::from_secs(1)}
             else if out.animating || out.interactive_transition {out.repaint_after.saturating_sub(self.frame_at.elapsed())}

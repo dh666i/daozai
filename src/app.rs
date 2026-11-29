@@ -772,6 +772,10 @@ pub struct App {
     /// 置物架页的两个分栏：0 = 文件，1 = 剪贴板。
     pub(crate) shelf_tab: usize,
     pub(crate) screen_tools: crate::screen_tools::ScreenTools,
+    pub(crate) transfer: crate::transfer::Transfer,
+    pub(crate) downloads: crate::downloads::Downloads,
+    pub(crate) mixer: crate::audio_mixer::Mixer,
+    pub(crate) download_progress: Option<Option<f32>>,
     pub(crate) peripherals: crate::peripherals::Panel,
     pub clipboard: crate::clipboard::Shared,
     pub(crate) clip_first: usize,
@@ -968,6 +972,10 @@ impl App {
             confirm_clear: None,
             shelf_tab: 0,
             screen_tools: Default::default(),
+            transfer: Default::default(),
+            downloads: Default::default(),
+            mixer: Default::default(),
+            download_progress: None,
             peripherals: Default::default(),
             clipboard: crate::clipboard::Shared::new(clipboard_on),
             clip_first: 0,
@@ -1558,6 +1566,17 @@ impl App {
 
     pub fn recording_active(&self) -> bool { self.screen_tools.active() }
 
+    pub fn open_transfer(&mut self) { self.transfer.show(None); }
+    pub fn open_downloads(&mut self) { self.downloads.open = true; }
+    pub fn open_mixer(&mut self) { self.mixer.open = true; }
+    pub fn desktop_tools_ui(&mut self, ctx: &egui::Context) {
+        self.transfer.ui(ctx);
+        self.mixer.ui(ctx);
+        self.downloads.tick(self.settings.browser_downloads);
+        for name in self.downloads.take_completed(){self.alert("下载完成",name,SHELF_PAGE,false);}
+        if self.downloads.ui(ctx, &mut self.settings.browser_downloads, &mut self.pending) {self.settings.save();}
+    }
+
     pub fn open_recorder(&mut self) {
         if !self.module_on(RECORDER_PAGE) {
             self.set_page_visible(RECORDER_PAGE, true);
@@ -1792,7 +1811,8 @@ impl App {
     fn lyric_power_space(&self) -> f32 {
         if self.pinned_peripheral().is_some() { crate::peripherals::ui::COMPACT_WIDTH + 10.0 } else { 0.0 }
     }
-    fn lyric_bar_width(&self)->f32 {self.lyric_content_width()+self.lyric_focus_space()+self.lyric_power_space()}
+    fn download_space(&self)->f32 {if self.download_progress.is_some(){32.0}else{0.0}}
+    fn lyric_bar_width(&self)->f32 {self.lyric_content_width()+self.lyric_focus_space()+self.lyric_power_space()+self.download_space()}
     fn notice_size(&self,a:&Alert)->(f32,f32) {
         let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.source==crate::extras::AlertSource::Internal && a.title=="蓝牙设备"{(HUD_W,48.0)}else if a.is_hud(){(HUD_W,38.0)}else{(334.0,44.0)};
         (width,height)
@@ -1807,12 +1827,13 @@ impl App {
         if !self.compact_notices()&&!self.open {
             if let Some(a)=&self.notice {let (width,height)=self.notice_size(a);return (width+self.pet_space(),height);}
         }
-        if self.pinned_peripheral().is_some() {
-            if self.screen_tools.active() {
+        if self.pinned_peripheral().is_some() || self.download_progress.is_some() {
+            if self.screen_tools.active() && self.pinned_peripheral().is_some() {
                 return if self.side() { (crate::side_dock::SIDE_BAR_W, 84.0) } else { (100.0 + self.pet_space(), BAR_H) };
             }
             if self.effective_minimal() && !self.island_lyrics_active() && self.t >= self.notification_bell_until {
-                return if self.side() { (crate::side_dock::SIDE_BAR_W, 38.0) } else { (BAR_W_MIN, BAR_H) };
+                let extra=if self.pinned_peripheral().is_some(){self.download_space()}else{0.0};
+                return if self.side() { (crate::side_dock::SIDE_BAR_W, 38.0+extra) } else { (BAR_W_MIN+extra, BAR_H) };
             }
         }
         if self.side() {
@@ -1860,6 +1881,7 @@ impl App {
         self.last_t = Some(env.t);
         self.t = env.t;
         if let Some(message) = self.screen_tools.poll() { self.say(&message); }
+        self.download_progress=self.downloads.progress();
         self.fullscreen_hidden=env.fullscreen_hidden;
         self.quota_tick();
         self.weather_tick();
@@ -1912,7 +1934,8 @@ impl App {
         if self.settings.clock_seconds { layout.widen_clock(24.0); }
         if let Some(extra)=self.weather_pill_extra(&ctx){ layout.widen(bar::WEATHER,extra); }
         if !self.settings.show_clock {layout.hide_clock();}
-        if self.pinned_peripheral().is_some() { layout.append_peripheral(); }
+        if self.pinned_peripheral().is_some() { layout.append_badge(bar::PERIPHERAL); }
+        if self.download_progress.is_some() {layout.append_badge(bar::DOWNLOAD);}
         if self.pet_enabled() {
             if let Some(a)=self.notice.as_ref().filter(|_|!self.compact_notices()&&!self.open){layout.x[bar::PET]=Some(22.0-(self.notice_size(a).0+self.pet_space())/2.0);}
             else if self.screen_tools.active() && self.pinned_peripheral().is_some() {layout.x[bar::PET]=Some(22.0-self.base_size().0/2.0);}
@@ -2054,7 +2077,7 @@ impl App {
         let notice_shape=notice_rect.map(|r|Rect::from_min_max(Pos2::new(r.left()-36.0,r.top()),r.max));
         let body=messenger_rect.filter(|_|outside_badge.is_none()).map_or(panel,|badge|panel.union(badge));
         let body=notice_shape.map_or(body,|notice|body.union(notice));
-        let minimal_strip = self.effective_minimal() && self.pinned_peripheral().is_none() && !self.island_lyrics_active() && self.notice.is_none() && self.t>=self.notification_bell_until;
+        let minimal_strip = self.effective_minimal() && self.pinned_peripheral().is_none() && self.download_progress.is_none() && !self.island_lyrics_active() && self.notice.is_none() && self.t>=self.notification_bell_until;
         let minimal_pill = minimal_strip && pc < 0.02;
         let flare = if minimal_pill || pill { 0.0 } else { lerp(5.0, FLARE, pc) };
         let k = (w / PW).clamp(0.3, 1.1);
@@ -2923,13 +2946,19 @@ impl App {
         let left = local_cx - width / 2.0;
         if !self.side() && compact_alpha > 0.004 && self.resident.target.x[bar::PERIPHERAL].is_some() {
             let badge_x = if lyric_mode {
-                left + self.lyric_bar_width() - 14.0 - crate::peripherals::ui::COMPACT_WIDTH / 2.0
+                left + self.lyric_bar_width() - self.download_space() - 14.0 - crate::peripherals::ui::COMPACT_WIDTH / 2.0
             } else if self.effective_minimal() && self.t >= self.notification_bell_until {
-                local_cx
+                local_cx-self.download_space()/2.0
             } else {
                 local_cx + self.resident.position(bar::PERIPHERAL)
             };
             self.draw_island_power(&base.faded(compact_alpha), badge_x, BAR_H / 2.0);
+        }
+        if !self.side() && compact_alpha>0.004 && self.download_progress.is_some() {
+            let x=if lyric_mode{left+self.lyric_bar_width()-24.0}
+                else if self.effective_minimal() && self.t>=self.notification_bell_until{local_cx+self.lyric_power_space()/2.0}
+                else{local_cx+self.resident.position(bar::DOWNLOAD)};
+            self.draw_download_progress(&base.faded(compact_alpha),x,BAR_H/2.0);
         }
         if let Some(galley)=self.island_lyric_layout.clone().filter(|_|lyric_alpha>0.003) {
             let c=base.faded(lyric_alpha);
@@ -2955,7 +2984,7 @@ impl App {
             c.painter.galley(position,galley,if lyric.is_some(){theme::WHITE}else{theme::GRAY});
             paint::playback_bars(&c,left+content_width-21.0,center_y,self.t,self.media.playing,theme::WHITE);
             if self.pomo.running {
-                let focus_right=(width-self.lyric_power_space()).min(content_width+self.lyric_focus_space());
+                let focus_right=(width-self.lyric_power_space()-self.download_space()).min(content_width+self.lyric_focus_space());
                 let alpha=smoothstep(0.88,1.0,(focus_right-content_width)/self.lyric_focus_space());
                 crate::focus_bar::draw(&c.faded(alpha),left+focus_right-14.0-crate::focus_bar::LYRIC_WIDTH/2.0,center_y,self.t,&self.pomo,self.phase_secs(self.pomo.phase),true);
             }
@@ -3071,6 +3100,16 @@ impl App {
         }
     }
 
+    pub(crate) fn draw_download_progress(&mut self,c:&Card,x:f32,y:f32){
+        let Some(progress)=self.download_progress else{return};
+        c.ring(x,y,8.5,2.0,theme::BTN_HOVER);
+        if let Some(p)=progress {if p>0.0{c.arc(x,y,8.5,-std::f32::consts::FRAC_PI_2,
+            -std::f32::consts::FRAC_PI_2+p*std::f32::consts::TAU,2.0,theme::GREEN);}}
+        c.seg((x,y-4.0),(x,y+3.0),1.3,theme::WHITE);
+        c.path(&[(x-3.0,y),(x,y+3.0),(x+3.0,y)],1.3,theme::WHITE);
+        if c.live && c.hit(x-11.0,y-12.0,22.0,24.0,"download-progress").on_hover_text("浏览器下载").clicked(){self.open_downloads();}
+    }
+
     /// 常驻内容：顶部停靠走共享元素过渡（药丸里的电池、时钟飞到顶栏）；
     /// 左右停靠时竖排内容随展开淡出，顶栏随面板内容淡入。
     fn resident_header(&mut self, base: &Card, panel: Rect, cx: f32, p: f32, reveal: f32, env: &Env) {
@@ -3100,7 +3139,11 @@ impl App {
         if bar_alpha>0.004 {
             let c=base.shifted(panel.min.x-base.origin.x,panel.min.y-base.origin.y).faded(bar_alpha);
             let c=if bar_alpha<0.8 {c.ghost()} else {c};
-            if minimal { self.draw_island_power(&c, panel.width()/2.0, panel.height()/2.0); }
+            if minimal {
+                let y=panel.height()/2.0;
+                self.draw_island_power(&c,panel.width()/2.0,y-self.download_space()/2.0);
+                if self.download_progress.is_some(){self.draw_download_progress(&c,panel.width()/2.0,y+self.lyric_power_space()/2.0);}
+            }
             else { self.side_bar(&c,panel.width(),panel.height(),env); }
         }
         if reveal>0.004 {self.shared_header(&base.faded(reveal),base.origin.x+PW/2.0,1.0,reveal,env);}
