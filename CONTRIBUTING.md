@@ -23,7 +23,9 @@ cargo run --locked --bin daozai
 
 常规测试使用合成数据。带 `#[ignore]` 的真实账号测试或截图导出测试须按需要显式运行；不要在公共 CI 中连接私人账号。
 
-录屏助手的构建脚本调用 Windows 自带的 .NET Framework x64 C# 编译器，使用 Visual Studio Build Tools 的 x64 C++ 可再发行运行库，从 NuGet 下载并校验固定版本的 ScreenRecorderLib。运行 `scripts/package.ps1` 打包时会自动执行这一步。便携包应完整解压，保留与 `daozai.exe` 同级的 `recorder` 目录。
+录屏助手使用 Visual Studio C++ x64 构建工具和 Windows SDK（推荐 10.0.26100），通过 fxc 编译颜色转换着色器。首次构建会下载并校验固定版本的 NVENC 头文件和用于旧版更新的 ScreenRecorderLib。运行 `scripts/package.ps1` 打包时会自动执行这一步。便携包应完整解压，保留与 `daozai.exe` 同级的 `recorder` 目录。
+
+在已开启 HDR 且支持 NVENC HEVC Main 10 的 Windows 主机上，运行 `./tests/recorder_capture.ps1` 可验证录屏。测试需要 Python、NumPy 和 FFmpeg，仅采集自身生成的动态窗口，关闭系统声音和麦克风，解码后核对亮度、独立帧、暂停和保存。
 
 ## 代码导航
 

@@ -6,7 +6,8 @@
 
 局域网互传采用 tiny_http、if-addrs 和 qrcode。浏览器扩展使用 Chrome / Edge Downloads API。原生隔空投送使用 WirDrop v0.2.14 的后台引擎、usbfwd 和 Wintun 0.14.1 amd64，按原始字节嵌入安装版、免安装版和更新包，离线解包并按 SHA-256 校验。进程之间通过本机命名管道交换事件。二进制出处和校验值见 [组件清单](../assets/airdrop/README.md)。
 
-- **录屏**使用 [ScreenRecorderLib 7.0.1](https://www.nuget.org/packages/ScreenRecorderLib/7.0.1) 和 Windows Media Foundation。打包脚本校验 NuGet 包 SHA-256，并在录屏助手目录附带 `ScreenRecorderLib-LICENSE.txt`。
+- **录屏**使用 Windows Graphics Capture、Direct3D 11、WASAPI 和 Media Foundation。NVIDIA 显卡通过驱动自带的 NVENC 编码。构建脚本下载并校验 [nvEncodeAPI.h n12.2.72.0](https://github.com/FFmpeg/nv-codec-headers/blob/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h)（MIT）。安装与录制均无需下载编码工具。
+- **旧版更新兼容**。v1.3.4 及更早版本的更新器会核对旧组件清单，因此保留 [ScreenRecorderLib 7.0.1](https://www.nuget.org/packages/ScreenRecorderLib/7.0.1)、对应的许可文件及运行库。打包脚本校验 NuGet 包的 SHA-256。
 - **录屏运行库**中的 Microsoft Visual C++ DLL 来自 Visual Studio Build Tools 的 x64 可再发行文件，保留微软的版权及再分发条款。[Microsoft 分发说明](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files)
 - **截图工具**调用 Windows OCR 和本机 [rqrr](https://crates.io/crates/rqrr/0.10.1) 二维码解码器。rqrr 的 Rust 实现采用 MIT 或 Apache-2.0，源自 quirc 的部分采用 ISC。对应版权及许可随发布包提供。
 

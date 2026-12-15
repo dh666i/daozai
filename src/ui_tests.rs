@@ -1129,7 +1129,7 @@ fn recorder_is_a_standalone_page_and_screenshot_tools_stay_on_the_shelf() {
     assert_eq!(h.app.shelf_tab, 0);
     h.app.show_page(crate::app::RECORDER_PAGE);
     h.hover(H::local(200.0, 44.0), 0.5);
-    for label in ["主显示器", "00:00", "开始录制", "麦克风", "系统声音", "录屏目录"] {
+    for label in ["主显示器", "00:00", "开始录制", "麦克风", "系统声音", "录屏目录", "原分辨率 · 自动 HDR · 最高帧率"] {
         assert!(visible(&h, label), "missing {label}");
     }
     assert!(!visible(&h, "截图提字"));

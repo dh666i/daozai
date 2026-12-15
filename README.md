@@ -30,6 +30,8 @@
 
 打开独立的「录屏」页，或右键系统托盘里的岛仔图标选择「录屏」，即可录制主显示器。系统声音默认开启，麦克风默认关闭，可在录屏页或「设置 → 录屏」中分别调整。
 
+岛仔按主屏原分辨率录制，目标帧率跟随屏幕刷新率。开启 Windows HDR 后，支持的 NVIDIA 显卡优先使用 10 位 HEVC 录制 HDR，高光和暗部层次随视频保留。发给普通播放器时，可在「设置 → 录屏」关闭「保留 HDR」，将高光映射到 SDR 后保存为 H.264。录屏页显示实际使用的颜色模式和目标帧率。
+
 录制时可暂停、继续，最后点击「停止并保存」生成 MP4。点击「录屏目录」可直接打开 Windows 视频文件夹下的「岛仔录屏」。
 
 ![录屏页面，包含系统声音、麦克风、开始录制和录屏目录](docs/images/readme/recorder.png)
@@ -72,4 +74,4 @@ cargo build --locked --release --bin daozai
 
 迟迟（chichi）负责本发行版的开发、维护和发布。项目沿用小唐的Token 与 Daozai 贡献者的岛仔 v0.6.66 源码，按 MIT 许可分发。[原项目](https://github.com/Renly1994/xiaotang-daozai/tree/v0.6.66) · [MIT 许可证](LICENSE)
 
-「悬浮云」皮肤由啵创作。桌面界面使用 Rust 和 egui，Windows 录屏使用 ScreenRecorderLib，二维码识别使用 rqrr。随附组件和素材的版权与许可证见[第三方声明](THIRD_PARTY_NOTICES.txt)和[依赖说明](docs/DEPENDENCIES.md)。[皮肤作者](https://github.com/hanhb123)
+「悬浮云」皮肤由啵创作。桌面界面使用 Rust 和 egui，Windows 录屏使用 Windows Graphics Capture、Media Foundation 和可用的 NVENC 硬件编码器，二维码识别使用 rqrr。随附组件和素材的版权与许可证见[第三方声明](THIRD_PARTY_NOTICES.txt)和[依赖说明](docs/DEPENDENCIES.md)。[皮肤作者](https://github.com/hanhb123)

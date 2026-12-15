@@ -16,13 +16,34 @@ use eframe::egui::Color32;
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { Starting, Recording, Pausing, Paused, Resuming, Stopping }
 
-enum Event { Ready, Paused, Resumed, End(Result<(), String>) }
+enum Event { Ready, Paused, Resumed, Mode(String), End(Result<(), String>) }
+
+fn mode_label(line: &str) -> Option<String> {
+    let mut fields = line.strip_prefix("MODE ")?.split_whitespace();
+    let width = fields.next()?.parse::<u32>().ok()?;
+    let height = fields.next()?.parse::<u32>().ok()?;
+    let fps = fields.next()?.parse::<u32>().ok()?;
+    if width == 0 || height == 0 || fps == 0 { return None; }
+    let color = match fields.next()? {
+        "HDR" => "HDR 10 位",
+        "MAPPED" => "HDR → SDR",
+        "SDR" => "SDR",
+        _ => return None,
+    };
+    let size = match (width, height) {
+        (3840, 2160) => "4K".into(),
+        (7680, 4320) => "8K".into(),
+        _ => format!("{height}p"),
+    };
+    Some(format!("{size} · {color} · 目标 {fps} FPS"))
+}
 
 struct Recording {
     input: ChildStdin,
     events: Receiver<Event>,
     path: PathBuf,
     phase: Phase,
+    mode: Option<String>,
     started: Option<Instant>,
     elapsed: Duration,
 }
@@ -60,6 +81,7 @@ impl ScreenTools {
         command.arg("--output").arg(&path);
         if settings.record_system_audio { command.arg("--system-audio"); }
         if settings.record_microphone { command.arg("--microphone"); }
+        if !settings.record_hdr { command.arg("--sdr"); }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -80,7 +102,10 @@ impl ScreenTools {
                     "PAUSED" => Event::Paused,
                     "RESUMED" => Event::Resumed,
                     "DONE" => { finished = true; continue; }
-                    _ => continue,
+                    text => match mode_label(text) {
+                        Some(mode) => Event::Mode(mode),
+                        None => continue,
+                    },
                 };
                 let _ = send.send(event);
             }
@@ -91,7 +116,7 @@ impl ScreenTools {
             };
             let _ = send.send(Event::End(result));
         });
-        self.recording = Some(Recording { input, events, path, phase: Phase::Starting, started: None, elapsed: Duration::ZERO });
+        self.recording = Some(Recording { input, events, path, phase: Phase::Starting, mode: None, started: None, elapsed: Duration::ZERO });
         Ok(())
     }
 
@@ -115,6 +140,7 @@ impl ScreenTools {
         let rec = self.recording.as_mut()?;
         while let Ok(event) = rec.events.try_recv() {
             match event {
+                Event::Mode(mode) => rec.mode = Some(mode),
                 Event::Ready | Event::Resumed => { rec.phase = Phase::Recording; rec.started = Some(Instant::now()); }
                 Event::Paused => {
                     if let Some(t) = rec.started.take() { rec.elapsed += t.elapsed(); }
@@ -202,8 +228,12 @@ impl ScreenTools {
         if button(c, 43.0, 101.0, 76.0, "录屏目录", theme::BTN) {
             self.open_directory(cmds);
         }
+        let profile = self.recording.as_ref().and_then(|r| r.mode.as_deref()).unwrap_or(
+            if settings.record_hdr { "原分辨率 · 自动 HDR · 最高帧率" } else { "原分辨率 · SDR · 最高帧率" }
+        );
+        c.centered_text(211.0, 112.5, profile, 10.0, W::Regular, theme::GRAY, H::Left);
         if let Some(path) = self.recent.as_ref() {
-            if button(c, 126.0, 101.0, 86.0, "播放上次录屏", theme::BTN) { cmds.push(Cmd::Open(path.clone())); }
+            if button(c, 125.0, 101.0, 76.0, "上次录屏", theme::BTN) { cmds.push(Cmd::Open(path.clone())); }
         }
     }
 
@@ -241,4 +271,19 @@ fn button(c: &Card, x: f32, y: f32, width: f32, label: &str, color: Color32) -> 
     let (response, inner) = capsule(c, x, y, width, 23.0, label, color, color.gamma_multiply(1.25));
     inner.text(x + width / 2.0, y + 16.0, label, 12.0, W::Semibold, theme::WHITE, H::Center);
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mode_label;
+
+    #[test]
+    fn recorder_reports_negotiated_format_and_target_only() {
+        assert_eq!(mode_label("MODE 3840 2160 160 HDR NVENC").as_deref(), Some("4K · HDR 10 位 · 目标 160 FPS"));
+        assert_eq!(mode_label("MODE 2560 1440 120 MAPPED MF").as_deref(), Some("1440p · HDR → SDR · 目标 120 FPS"));
+        assert_eq!(mode_label("MODE 1920 1080 60 SDR NVENC").as_deref(), Some("1080p · SDR · 目标 60 FPS"));
+        for line in ["READY", "MODE 0 2160 60 HDR", "MODE 3840 2160 0 HDR", "MODE 3840 2160 60 BAD", "STATS 300 50000000"] {
+            assert!(mode_label(line).is_none());
+        }
+    }
 }

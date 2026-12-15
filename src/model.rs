@@ -1,4 +1,4 @@
-﻿//! 持久化与状态模型。
+//! 持久化与状态模型。
 //!
 //! 文件布局与原工具同名同结构（原工具字符串中可见的路径与键名），但默认目录
 //! 用独立的 `%APPDATA%\Daozai`，避免与原工具的 `%APPDATA%\Nusa` 互相覆盖：
@@ -285,6 +285,8 @@ pub struct Settings {
     pub clipboard_history: bool,
     pub record_system_audio: bool,
     pub record_microphone: bool,
+    /// 在 HDR 主屏上优先保留 10 位 HDR，关闭后映射到 SDR。
+    pub record_hdr: bool,
     /// 天气页要看的城市；留空表示按网络出口自动定位。
     pub weather_city: String,
     /// 用户确认的具体地点；刷新时直接使用坐标，避免同名城市重新匹配。
@@ -299,7 +301,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-Self { display_id: String::new(), skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true; crate::app::PAGE_COUNT], page_order: std::array::from_fn(|i| i), show_clock: true, show_battery: true, show_weather: true, clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, bluetooth_notifications: true, peripheral_pin: String::new(), peripheral_identity: None, peripheral_low_alert: true, peripheral_full_alert: true, browser_downloads: false, peripheral_warn_at: 20, peripheral_auto: true, peripheral_auto_at: 20, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, lyric_delay_ms:-350, hide_fullscreen: true, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code: true, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, record_system_audio: true, record_microphone: false, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
+Self { display_id: String::new(), skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true; crate::app::PAGE_COUNT], page_order: std::array::from_fn(|i| i), show_clock: true, show_battery: true, show_weather: true, clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, bluetooth_notifications: true, peripheral_pin: String::new(), peripheral_identity: None, peripheral_low_alert: true, peripheral_full_alert: true, browser_downloads: false, peripheral_warn_at: 20, peripheral_auto: true, peripheral_auto_at: 20, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, lyric_delay_ms:-350, hide_fullscreen: true, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code: true, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, record_system_audio: true, record_microphone: false, record_hdr: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false, render_compat_reason: String::new() }
     }
 }
 
@@ -426,6 +428,7 @@ impl Settings {
                 "clipboard_history" => s.clipboard_history = v != "0",
                 "record_system_audio" => s.record_system_audio = v != "0",
                 "record_microphone" => s.record_microphone = v == "1",
+                "record_hdr" => s.record_hdr = v != "0",
                 "weather_city" => s.weather_city = v.trim().to_string(),
                 "weather_position" => s.weather_position=serde_json::from_str::<Option<crate::weather::Position>>(&v).ok().flatten().filter(|p|p.valid()),
                 "weather_saved" => s.weather_saved=serde_json::from_str::<Vec<crate::weather::Position>>(&v).unwrap_or_default().into_iter().filter(|p|p.valid()).collect(),
@@ -520,6 +523,7 @@ impl Settings {
                 ("clipboard_history".into(), (self.clipboard_history as u8).to_string()),
                 ("record_system_audio".into(), (self.record_system_audio as u8).to_string()),
                 ("record_microphone".into(), (self.record_microphone as u8).to_string()),
+                ("record_hdr".into(), (self.record_hdr as u8).to_string()),
                 ("weather_city".into(), self.weather_city.clone()),
                 ("weather_position".into(), serde_json::to_string(&self.weather_position).unwrap()),
                 ("weather_saved".into(), serde_json::to_string(&self.weather_saved).unwrap()),

@@ -19,6 +19,21 @@ fn recorder_audio_preferences_persist_through_the_island_controls() {
 }
 
 #[test]
+fn recorder_preserves_hdr_by_default_and_remembers_sdr() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _h = H::new();
+    let dir = crate::model::config_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.txt"), "record_microphone=1\nrecord_system_audio=0\n").unwrap();
+    let mut settings = crate::model::Settings::load();
+    assert!(settings.record_hdr);
+    settings.record_hdr = false;
+    settings.save();
+    let saved = crate::model::Settings::load();
+    assert!(!saved.record_hdr && saved.record_microphone && !saved.record_system_audio);
+}
+
+#[test]
 fn peripheral_preferences_upgrade_and_roundtrip(){
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let _h=H::new();
     let dir=crate::model::config_dir();

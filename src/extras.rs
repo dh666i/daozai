@@ -1579,13 +1579,21 @@ impl App {
                         let on=self.settings_feature_header(ui,crate::app::RECORDER_PAGE,"主显示器 · MP4",|_,_|{});
                         let recording=self.recording_active();
                         ui.add_space(8.0);
+                        settings_label(ui,"画质与帧率");
+                        ui.add_enabled_ui(on && !recording,|ui|settings_card(ui,|ui|{
+                            setting_row(ui,"保留 HDR","优先录制 10 位 HDR（HEVC）。关闭后将高光映射到 SDR（H.264），适合分享。",&mut self.settings.record_hdr);
+                            ui.separator();
+                            settings_hint(ui,"按主屏原分辨率录制，目标帧率跟随刷新率。实际帧率取决于画面更新和显卡负载。");
+                            settings_hint(ui,"普通屏幕或编码器不支持 HDR 时，自动保存为 SDR。");
+                        }));
+                        ui.add_space(8.0);
                         settings_label(ui,"录制声音");
                         ui.add_enabled_ui(on && !recording,|ui|settings_card(ui,|ui|{
                             setting_row(ui,"系统声音","录制默认播放设备上的声音",&mut self.settings.record_system_audio);
                             ui.separator();
                             setting_row(ui,"麦克风","录制默认输入设备上的声音",&mut self.settings.record_microphone);
                         }));
-                        if recording {settings_hint(ui,"停止当前录制后可更改声音来源。");}
+                        if recording {settings_hint(ui,"停止当前录制后可更改画质和声音来源。");}
                         ui.add_space(8.0);
                         settings_label(ui,"视频文件");
                         settings_card(ui,|ui|{

@@ -4,6 +4,7 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $projectRoot 'target\recorder' }
 $output = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $cache = [IO.Directory]::CreateDirectory((Join-Path $projectRoot 'target\recorder-dependencies')).FullName
+# v1.3.4 and older updaters require these exact DLLs in the ZIP manifest.
 $package = Join-Path $cache 'screenrecorderlib.7.0.1.nupkg'
 $expected = '5032DB2821316391FE0322739D658BD8CE4EF059B02542E97B09FA1E47C04E84'
 if (!(Test-Path -LiteralPath $package) -or (Get-FileHash -LiteralPath $package).Hash -ne $expected) {
@@ -35,8 +36,28 @@ foreach ($name in @('msvcp140.dll', 'concrt140.dll', 'vcruntime140.dll', 'vcrunt
     Copy-Item -LiteralPath (Join-Path $crt.FullName $name) -Destination $output -Force
 }
 
-$compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+# nvEncodeAPI.h is only used at build time. NVENC is supplied by the Windows driver.
+$header = Join-Path $cache 'nvEncodeAPI.h'
+$expectedHeader = '4677A397E3EC5300A6B38BF49CBA42BB63A922AB26F24BC63A05ED08857CBA16'
+if (!(Test-Path -LiteralPath $header) -or (Get-FileHash -LiteralPath $header).Hash -ne $expectedHeader) {
+    $temp = "$header.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.2.72.0/include/ffnvcodec/nvEncodeAPI.h' -OutFile $temp
+        if ((Get-FileHash -LiteralPath $temp).Hash -ne $expectedHeader) { throw 'NVENC header checksum mismatch.' }
+        Copy-Item -LiteralPath $temp -Destination $header -Force
+    } finally {
+        if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp }
+    }
+}
+
+$source = Join-Path $projectRoot 'helpers\recorder'
 $exe = Join-Path $output 'DaozaiRecorder.exe'
-& $compiler /nologo /target:exe /platform:x64 /optimize+ "/out:$exe" "/reference:$library" (Join-Path $projectRoot 'helpers\recorder\Program.cs')
+& (Join-Path $vsRoot 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+$shader = Join-Path $cache 'color_shader.h'
+& fxc.exe /nologo /T cs_5_0 /E convert /O3 /Vn colorShader /Fh $shader (Join-Path $source 'color.hlsl')
+if ($LASTEXITCODE -ne 0) { throw 'Failed to compile the recorder color shader.' }
+$object = Join-Path $cache 'recorder.obj'
+& cl.exe /nologo /O2 /MT /EHsc /utf-8 /std:c++17 "/I$cache" "/Fo$object" "/Fe$exe" (Join-Path $source 'main.cpp') d3d11.lib dxgi.lib windowsapp.lib user32.lib ole32.lib mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib wmcodecdspuuid.lib /link /Brepro
 if ($LASTEXITCODE -ne 0) { throw 'Failed to build DaozaiRecorder.exe.' }
+& (Join-Path $PSScriptRoot 'check-runtime.ps1') -Executable $exe | Out-Null
 Write-Output $exe
