@@ -44,6 +44,25 @@ pub struct Clip {
     /// 本地时间 `HH:MM`。
     pub at: String,
     pub pinned: bool,
+    /// 置顶条目按此值升序显示，0 表示最近置顶。
+    pub(crate) top_order: Option<u64>,
+}
+
+impl Clip {
+    /// Windows 文本不含内嵌 NUL，图片键和相同内容的纯文本永远不会冲突。
+    pub(crate) fn key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.image {
+            Some(img) => format!("\0{}", img.key).into(),
+            None => self.text.as_str().into(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match &self.image {
+            Some(img) => crate::tr!("图片  {w} × {h}", "Image  {w} × {h}"; w=img.width, h=img.height),
+            None => preview(&self.text),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -55,10 +74,14 @@ pub struct History {
 }
 
 impl History {
-    /// 新内容放最前；同样的文字只留一条（移到最前、保留固定状态）。
+    /// 新内容放到最近复制的第一条，同样的文字保留原有固定和置顶状态。
     pub fn push(&mut self, text: &str, at: &str) -> bool {
         if text.trim().is_empty() || text.chars().count() > MAX_CHARS { return false; }
-        self.insert(Clip { text: text.into(), image: None, at: at.into(), pinned: false })
+        // 复制的整段内容像常见 API 密钥时，不写入普通文本历史。
+        if text.trim().strip_prefix("sk-").is_some_and(|key| {
+            key.len() >= 24 && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) { return false; }
+        self.insert(Clip { text: text.into(), image: None, at: at.into(), pinned: false, top_order: None })
     }
 
     fn push_picture(&mut self, width: u32, height: u32, png: &[u8], at: &str) -> bool {
@@ -76,15 +99,16 @@ impl History {
         if !path.is_file() && std::fs::create_dir_all(dir).and_then(|_| crate::model::atomic_write(&path, png)).is_err() {
             return false;
         }
-        self.insert(Clip { text: String::new(), image: Some(image), at: at.into(), pinned: false })
+        self.insert(Clip { text: String::new(), image: Some(image), at: at.into(), pinned: false, top_order: None })
     }
 
     fn insert(&mut self, mut clip: Clip) -> bool {
-        clip.pinned = match self.items.iter().position(|c| c.text == clip.text && c.image == clip.image) {
-            Some(0) => return false,
-            Some(i) => self.items.remove(i).pinned,
-            None => false,
-        };
+        if let Some(index)=self.position(&clip.key()) {
+            if index==0 { return false; }
+            let old=self.items.remove(index);
+            clip.pinned=old.pinned;
+            clip.top_order=old.top_order;
+        }
         self.items.insert(0, clip);
         let mut bytes: u64 = self.items.iter().filter(|c| c.pinned).filter_map(|c| c.image.as_ref()).map(|i| i.bytes).sum();
         let mut recent = 0;
@@ -102,6 +126,31 @@ impl History {
         });
         self.changed(&removed);
         true
+    }
+
+    /// 完整文字是去重键。界面在持锁时按此键定位要操作的记录。
+    pub(crate) fn position(&self, text: &str) -> Option<usize> {
+        self.items.iter().position(|clip| clip.key() == text)
+    }
+
+    pub(crate) fn display_items(&self) -> Vec<Clip> {
+        let mut items = self.items.clone();
+        // 稳定排序，保留所有未置顶条目的最近复制顺序。
+        items.sort_by_key(|clip| (clip.top_order.is_none(), clip.top_order));
+        items
+    }
+
+    pub(crate) fn toggle_top(&mut self, text: &str) -> Option<bool> {
+        let index = self.position(text)?;
+        let topped = self.items[index].top_order.take().is_none();
+        if topped {
+            for order in self.items.iter_mut().filter_map(|clip| clip.top_order.as_mut()) {
+                *order = order.saturating_add(1);
+            }
+            self.items[index].top_order = Some(0);
+        }
+        self.changed(&[]);
+        Some(topped)
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -128,18 +177,17 @@ impl History {
     }
 
     fn to_json(&self) -> Vec<u8> {
-        let rows: Vec<_> = self.items.iter().map(|c| {
-            let mut row = serde_json::json!({"pinned": c.pinned,"text": c.text, "at": c.at});
-            if let Some(image) = &c.image { row["image"] = serde_json::json!(image); }
-            row
-        }).collect();
+        let rows: Vec<_> = self.items.iter().map(|c| serde_json::json!({
+            "image": c.image,
+            "pinned": c.pinned, "text": c.text, "at": c.at, "top_order": c.top_order,
+        })).collect();
         serde_json::to_vec(&rows).unwrap_or_default()
     }
 
     pub fn from_json(raw: &[u8]) -> Self {
         let rows: Vec<serde_json::Value> = serde_json::from_slice(raw).unwrap_or_default();
         let items = rows.iter().filter_map(|row| {
-            let image = match row.get("image") {
+            let image = match row.get("image").filter(|v|!v.is_null()) {
                 Some(value) => {
                     let img: Picture = serde_json::from_value(value.clone()).ok()?;
                     if !img.valid() { return None; }
@@ -148,11 +196,12 @@ impl History {
                 None => None,
             };
             let text = row.get("text").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            if image.is_none() && text.is_empty() { return None; }
+            if image.is_none() && (text.is_empty() || text.contains('\0')) { return None; }
             Some(Clip { text, image,
             at: row.get("at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             pinned: row.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true),
-        })}).take(MAX_PINNED + MAX_RECENT).collect();
+            top_order: row.get("top_order").and_then(|v| v.as_u64()),
+            })}).take(MAX_PINNED + MAX_RECENT).collect();
         Self { items, ..Self::default() }
     }
 
@@ -214,6 +263,15 @@ impl Shared {
     pub fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Relaxed) }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, History> {
         self.history.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg(all(windows,not(test)))]
+    pub(crate) fn copy_key(&self, key: &str) -> bool {
+        let history = self.lock();
+        let Some(index) = history.position(key) else {return false};
+        let clip = history.items[index].clone();
+        let dir = history.image_dir();
+        drop(history);
+        copy_history(&clip, dir.as_deref())
     }
     fn record_update(&self, text: &str, from_history: bool) -> bool {
         !from_history && self.record(text)
@@ -460,6 +518,17 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_skips_likely_api_keys_without_losing_normal_text() {
+        let mut h = History::default();
+        let key = format!("sk-{}", "a1".repeat(16));
+        assert!(!h.push(&format!(" {key}\n"), "10:00"));
+        assert!(!h.push(&format!("sk-proj-{}", "Ab_c-d".repeat(16)), "10:00"));
+        assert!(h.items.is_empty() && h.version==0);
+        assert!(h.push("sk-123", "10:00"));
+        assert!(h.push("sk-开头的文本不会被忽略", "10:01"));
+    }
+
+    #[test]
     fn history_copy_preserves_order_but_external_copy_promotes() {
         let shared = Shared { history: Default::default(), enabled: Arc::new(AtomicBool::new(true)) };
         shared.lock().items.clear();
@@ -481,9 +550,13 @@ mod tests {
         assert_eq!(h.items.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(h.items[0].at, "09:03");
         h.items[1].pinned = true; // b
+        assert_eq!(h.toggle_top("a"), Some(true));
+        assert_eq!(h.toggle_top("b"), Some(true));
         for i in 0..(MAX_RECENT + 5) { h.push(&format!("n{i}"), "10:00"); }
         assert_eq!(h.items.iter().filter(|c| !c.pinned).count(), MAX_RECENT);
-        assert!(h.items.iter().any(|c| c.text == "b" && c.pinned), "固定的不会被挤掉");
+        assert_eq!(h.toggle_top("a"), None, "仅置顶的仍受最近历史上限约束");
+        let first = &h.display_items()[0];
+        assert!(first.text == "b" && first.pinned && first.top_order.is_some(), "固定的不会被挤掉");
         h.clear_recent();
         assert_eq!(h.items.len(), 1);
         assert!(!h.push(&"x".repeat(MAX_CHARS + 1), "10:00"), "超长内容不记录");
@@ -495,16 +568,46 @@ mod tests {
         std::fs::write(&path, br#"[{"text":"old","at":"08:00"}]"#).unwrap();
         let mut history = History::load_from(path.clone());
         assert!(history.items[0].pinned);
-        history.push("保留", "09:00");
+        assert_eq!(history.items[0].top_order, None, "旧固定记录升级后默认不置顶");
+        history.push("临时置顶", "09:00");
         history.push("删除", "09:01");
+        assert_eq!(history.toggle_top("old"), Some(true));
+        assert_eq!(history.toggle_top("临时置顶"), Some(true));
         history.remove(0);
         let mut reopened = History::load_from(path.clone());
         assert_eq!(reopened.items, history.items);
+        assert_eq!(reopened.display_items()[0].text, "临时置顶");
+        assert_eq!(reopened.display_items()[1].text, "old");
         reopened.clear_recent();
         let final_history = History::load_from(path.clone());
         assert_eq!(final_history.items.len(), 1);
         assert_eq!(final_history.items[0].text, "old");
+        assert!(final_history.items[0].top_order.is_some());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn clipboard_top_uses_record_identity_and_preserves_copy_order() {
+        let mut history = History::default();
+        for text in ["a", "b", "c"] {
+            history.push(text, "09:00");
+        }
+        let selected = history.display_items()[1].text.clone();
+        history.push("d", "09:00");
+        assert_eq!(history.toggle_top(&selected), Some(true));
+        assert_eq!(history.toggle_top("a"), Some(true));
+        let visible = |history: &History| {
+            history.display_items().into_iter().map(|clip| clip.text).collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&history), ["a", "b", "d", "c"]);
+        assert!(history.push("b", "09:01"));
+        assert_eq!(history.items[0].text, "b");
+        assert_eq!(history.items[0].at, "09:01");
+        assert_eq!(visible(&history), ["a", "b", "d", "c"]);
+        assert_eq!(history.toggle_top("a"), Some(false));
+        assert_eq!(visible(&history), ["b", "d", "c", "a"]);
+        assert_eq!(history.toggle_top("b"), Some(false));
+        assert_eq!(visible(&history), ["b", "d", "c", "a"]);
     }
 
     #[test]

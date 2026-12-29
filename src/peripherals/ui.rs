@@ -105,6 +105,13 @@ fn frame_key(ctx: &egui::Context) -> Id {
     Id::new(("peripheral-animation", ctx.viewport_id()))
 }
 
+pub(crate) fn request_power_frame(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let key = frame_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, pass));
+    ctx.request_repaint_after(Duration::from_secs_f64(1.0 / 60.0));
+}
+
 pub(crate) fn needs_frame(ctx: &egui::Context) -> bool {
     let key = frame_key(ctx);
     let pass = ctx.cumulative_pass_nr();
@@ -147,10 +154,7 @@ fn draw_gauge(c: &Card, device: &Device, state: PowerState, cx: f32, cy: f32, ra
         .zip(device.level)
         .is_some_and(|(shown, actual)| (shown - f32::from(actual) / 100.0).abs() > f32::EPSILON);
     if c.live && motion && (charging || low || transitioning) {
-        let pass = ctx.cumulative_pass_nr();
-        let key = frame_key(ctx);
-        ctx.data_mut(|data| data.insert_temp(key, pass));
-        ctx.request_repaint_after(Duration::from_secs_f64(1.0 / 60.0));
+        request_power_frame(ctx);
     }
 
     let color = tint(state);

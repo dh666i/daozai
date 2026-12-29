@@ -469,7 +469,13 @@ static ROOT_VIEWPORT_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 
 /// 原生 wgpu 在当前帧截图，并在应用的下一帧起点收取结果。
 #[derive(Debug)]
-pub struct InteractiveCapture(pub std::time::Instant);
+pub struct InteractiveCapture {
+    /// 下一帧调度截止时间。
+    pub deadline: std::time::Instant,
+    /// 可选物理像素裁区。交换链尺寸变化或同帧有多个截图请求时整帧读回。
+    #[cfg(feature = "wgpu")]
+    pub region: Option<egui_wgpu::capture::ReadbackRegion>,
+}
 
 /// 设置主窗口的额外缩放倍率（下一帧生效）。非有限值或越界值会被收回到 0.5..=3.0。
 #[cfg(not(target_arch = "wasm32"))]
@@ -482,6 +488,18 @@ pub fn set_root_viewport_scale(scale: f32) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn root_viewport_scale() -> f32 {
     f32::from_bits(ROOT_VIEWPORT_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub fn install_win11_dpi_change_subclass(hwnd: *mut std::ffi::c_void) {
+    native::winit_integration::install_windows_dpi_change_subclass_raw(hwnd);
+}
+
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub fn is_win11_dpi_workaround_build(major: u32, build: u32) -> bool {
+    native::winit_integration::is_windows_11_dpi_workaround_build(major, build)
 }
 
 /// 把 egui-winit 产生的主窗口输入换算到放大后的逻辑点。

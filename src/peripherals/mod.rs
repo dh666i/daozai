@@ -89,6 +89,8 @@ pub(crate) struct Panel {
     #[cfg(windows)]
     receiver: Option<Receiver>,
     wireless: Vec<Device>,
+    // Keep a stable snapshot for the native device list. The existing HID worker owns the receiver.
+    pub(crate) rog_devices: Vec<bt::Device>,
     thresholds: Thresholds,
     readings_changed: bool,
     warned: HashSet<String>,
@@ -119,17 +121,35 @@ impl Receiver {
 }
 
 impl Panel {
-    pub(crate) fn update_bt(&mut self, found: &bt::Snapshot) {
-        self.bt_seen = Some(std::time::Instant::now());
-        let devices = found.devices.iter().map(|d| {
-            let p = found.power.get(&d.id).filter(|p| p.observed_at.elapsed() < Duration::from_secs(150));
+    #[cfg(test)]
+    pub(crate) fn update_bt(&mut self, found: &[bt::Device]) {
+        self.refresh_power(found, |d| (d.battery, d.reading.as_ref().and_then(|r| r.charging)));
+    }
+
+    fn refresh_power(&mut self, found: &[bt::Device], reading: impl Fn(&bt::Device) -> (Option<u8>, Option<bool>)) {
+        let now = std::time::Instant::now();
+        self.bt_seen = Some(now);
+        let devices = found.iter().filter(|d|d.connected && !d.id.starts_with("rog:")).map(|d| {
+            let (level, charging) = if d.stale_at(now) { (None, None) } else { reading(d) };
             Device {
-                id: format!("bt-{}", d.id), name: d.name.clone(), kind: d.kind, transport: Transport::Bluetooth,
-                level: p.and_then(|p| d.battery.or(p.full.then_some(100))),
-                charging: p.and_then(|p| p.charging), threshold: None,
+                id: format!("bt-{}", d.id), name: d.name.clone(), kind: d.icon_kind(),
+                transport: if d.kind == DeviceKind::Receiver24G { Transport::Wireless24 } else { Transport::Bluetooth },
+                level, charging, threshold: None,
             }
         }).collect::<Vec<_>>();
         if self.bluetooth != devices { self.bluetooth = devices; self.merge(); }
+    }
+
+    fn set_rog_devices(&mut self, devices: Vec<Device>) {
+        let now = std::time::Instant::now();
+        self.rog_devices = devices.iter().map(|d| bt::Device {
+            id: d.id.clone(), name: d.name.clone(), kind: DeviceKind::Receiver24G,
+            receiver_icon_kind: Some(d.kind), battery: d.level,
+            reading: d.level.map(|level| bt::BatteryReading::new(level, bt::BatterySource::UsbReceiver, now, d.charging)),
+            ..Default::default()
+        }).collect();
+        self.wireless = devices;
+        self.merge();
     }
 
     fn merge(&mut self) {
@@ -159,16 +179,15 @@ impl Panel {
         if let Some(reply) = self.receiver.as_ref().and_then(|rx| rx.data.try_recv().ok()) {
             self.scanning = false;
             match reply {
-                Ok(devices) => { self.wireless = devices; self.error = None; }
-                Err(e) => { self.wireless.clear(); self.error = Some(e); }
+                Ok(devices) => { self.set_rog_devices(devices); self.error = None; }
+                Err(e) => { self.set_rog_devices(Vec::new()); self.error = Some(e); }
             }
-            self.merge();
         }
     }
 
     fn update_low_power(&mut self, settings: &Settings) -> Vec<String> {
         let thresholds = Thresholds {
-            warning: settings.peripheral_low_alert.then_some(settings.peripheral_warn_at),
+            warning: (settings.bluetooth_battery_notifications && settings.peripheral_low_alert).then_some(settings.peripheral_warn_at),
             resident: settings.peripheral_auto.then_some(settings.peripheral_auto_at),
         };
         if !self.readings_changed && thresholds == self.thresholds { return Vec::new(); }
@@ -186,10 +205,10 @@ impl Panel {
         for device in &self.devices {
             if let Some(at) = thresholds.warning {
                 let warned = self.warned.contains(&device.id);
-                if let Some(level) = device.low_reading(at, warned) {
+                if device.low_reading(at, warned).is_some() {
                     if !warned {
                         self.warned.insert(device.id.clone());
-                        result.push(format!("{} · 剩余 {}%", device.name, level));
+                        result.push(device.id.clone());
                     }
                 } else if device.level.is_some() || device.charging == Some(true) {
                     self.warned.remove(&device.id);
@@ -253,9 +272,6 @@ impl Panel {
 }
 
 impl crate::app::App {
-    pub fn sync_bluetooth_power(&mut self, snapshot: &bt::Snapshot) {
-        if self.module_on(crate::app::PERIPHERALS_PAGE) { self.peripherals.update_bt(snapshot); }
-    }
     #[cfg(windows)]
     pub fn poll_peripherals(&mut self) {
         let enabled = self.module_on(crate::app::PERIPHERALS_PAGE);
@@ -264,16 +280,36 @@ impl crate::app::App {
             self.settings.save();
         }
         if enabled {
-            for name in self.peripherals.history.poll(&self.peripherals.devices, chrono::Utc::now().timestamp()) {
-                if self.settings.peripheral_full_alert {
-                    self.alert("外设已充满", format!("{name} · 100%"), crate::app::PERIPHERALS_PAGE, true);
-                }
-            }
-            for message in self.peripherals.update_low_power(&self.settings) {
-                self.alert("外设电量低", message, crate::app::PERIPHERALS_PAGE, true);
+            let full = self.peripherals.history.poll(&self.peripherals.devices, chrono::Utc::now().timestamp());
+            if self.settings.peripheral_full_alert {
+                for id in full { self.power_alert(&id, true); }
             }
         }
     }
+
+    fn power_alert(&mut self, id: &str, full: bool) {
+        let id = id.strip_prefix("bt-").unwrap_or(id);
+        let Some(d) = self.wireless_devices.iter().find(|d| d.id == id && d.connected && !d.stale_at(std::time::Instant::now())).cloned() else {return};
+        let event = if full { "已充满，可以拔掉了" }
+            else if d.battery.is_some_and(|b| b <= 10) { "电量即将耗尽，请尽快充电" }
+            else { "电量偏低" };
+        self.battery_alert(&d, event);
+    }
+
+    pub(crate) fn sync_power_readings(&mut self, changed: bool) {
+        // Re-evaluate freshness during long scans, without cloning every name at display refresh rate.
+        if changed || self.peripherals.bt_seen.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            let fx = &self.wireless_fx;
+            self.peripherals.refresh_power(&self.wireless_devices, |d| {
+                let source = fx.get(&d.id);
+                (crate::bluetooth_ui::stable_level(d, source), crate::bluetooth_ui::charge_state(d, source))
+            });
+        }
+        for id in self.peripherals.update_low_power(&self.settings) {
+            self.power_alert(&id, false);
+        }
+    }
+
     pub(crate) fn pinned_peripheral(&self) -> Option<&Device> {
         self.peripherals.resident(&self.settings)
             .filter(|_| self.module_on(crate::app::PERIPHERALS_PAGE))
@@ -283,6 +319,26 @@ impl crate::app::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rog_snapshot_is_shared_with_wireless_details_without_creating_a_second_device() {
+        let mut panel=Panel::default();
+        let mut d=reading("rog:1ace:07:synthetic",Some(9));
+        d.transport=Transport::Wireless24;
+        d.kind=DeviceKind::Mouse;
+        panel.set_rog_devices(vec![d.clone()]);
+        let snapshot=panel.rog_devices.clone();
+        assert_eq!(snapshot[0].icon_kind(),DeviceKind::Mouse);
+        assert_eq!(snapshot[0].battery,Some(9));
+        panel.update_bt(&snapshot);
+        assert_eq!(panel.devices,vec![d]);
+        let settings=Settings::default();
+        assert_eq!(panel.update_low_power(&settings),["rog:1ace:07:synthetic"]);
+        assert_eq!(panel.resident(&settings).unwrap().level,Some(9));
+        panel.set_rog_devices(vec![]);
+        panel.update_low_power(&settings);
+        assert!(panel.rog_devices.is_empty() && panel.resident(&settings).is_none());
+    }
 
     #[test]
     fn selected_device_survives_missing_scans_and_restart_without_obsolete_power() {

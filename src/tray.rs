@@ -10,7 +10,7 @@
 //! - `Exit` 先摘图标再 `ExitProcess`；`TaskbarCreated` 广播时重建图标。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -18,11 +18,13 @@ use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::{CreateMutexW, ExitProcess};
 use windows::Win32::UI::Shell::{
@@ -31,8 +33,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::model::AutostartState;
+
 /// 原版的托盘回调消息。
 pub const WM_TRAY: u32 = WM_APP + 9;
+const WM_TRAY_NOTIFY: u32 = WM_APP + 10;
 /// 仅构建并导出当前菜单状态，不弹出菜单（自动化取证用）。
 pub const WM_TRAY_DUMP: u32 = WM_APP + 2;
 /// 在屏幕坐标 (wparam, lparam) 弹出菜单（隐藏桌面取证用）。
@@ -50,21 +55,24 @@ const CMD_TRANSFER:u32=8;
 const CMD_MIXER:u32=9;
 const CMD_DOWNLOADS:u32=10;
 const TIMER_MENU: usize = 12;
+const TIMER_ICON: usize = 13;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Daozai");
+const STARTUP_APPROVED_RUN: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+const RUN_COMMAND_MAX: usize = 260;
 const MUTEX_NAME: PCWSTR = w!("Local\\Daozai.SingleInstance");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub pet: bool,
     pub minimal: bool,
-    pub autostart: bool,
 }
 
-/// 菜单固定中文：启动 / 吉祥物 / 极简 / —— / 设置 / 关于 / 退出。
+/// 菜单顺序由项 ID 确定，显示文案跟随界面语言。
 fn labels() -> [&'static str; 10] {
-    ["开机启动", "吉祥物", "极简刘海", "关于岛仔", "退出", "设置…", "录屏", "文件互传", "声音", "浏览器下载"]
+    [crate::tr!("开机启动", "Launch at startup"), crate::tr!("吉祥物", "Mascot"), crate::tr!("极简刘海", "Minimal notch"), crate::tr!("关于岛仔", "About Daozai"), crate::tr!("退出", "Quit"), crate::tr!("设置…", "Settings…"), crate::tr!("录屏", "Recording"), crate::tr!("文件互传", "File transfer"), crate::tr!("声音", "Sound"), crate::tr!("浏览器下载", "Browser downloads")]
 }
 
 struct Ctx {
@@ -75,9 +83,67 @@ struct Ctx {
     before_exit: Box<dyn Fn() + Send>,
     added: AtomicBool,
     adds: AtomicU32,
+    retries: std::cell::Cell<usize>,
+    notices: Receiver<TrayNotice>,
+    resend: std::cell::Cell<Option<TrayNotice>>,
+}
+
+struct TrayNotice {
+    title: String,
+    body: String,
+    sound: bool,
+    queued: std::time::Instant,
+}
+
+impl TrayNotice {
+    fn show(&self, hwnd: HWND) -> bool {
+        let mut nid=NOTIFYICONDATAW {cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:hwnd,uID:TRAY_UID,uFlags:NIF_INFO,dwInfoFlags:NIIF_INFO,..Default::default()};
+        fill_tip(&mut nid.szInfoTitle,&self.title);
+        fill_tip(&mut nid.szInfo,&self.body);
+        if !self.sound {nid.dwInfoFlags.0|=0x10;} // NIIF_NOSOUND
+        unsafe { Shell_NotifyIconW(NIM_MODIFY,&nid).as_bool() }
+    }
+}
+
+// 登记恢复后只重发一次失败的提醒，不补发休眠前或长时间阻塞时积压的内容。
+fn flush_notices(notices: &Receiver<TrayNotice>, retry: Option<TrayNotice>, mut send: impl FnMut(&TrayNotice) -> bool) -> Option<TrayNotice> {
+    let fresh = |n: &TrayNotice| n.queued.elapsed() < Duration::from_secs(10);
+    if let Some(n) = retry.filter(fresh) { send(&n); }
+    while let Ok(n) = notices.try_recv() {
+        if fresh(&n) && !send(&n) { return Some(n); }
+    }
+    None
+}
+
+fn icon_retry_delay(retries: &mut usize, added: bool) -> Option<u32> {
+    if added {
+        *retries = 0;
+        return None;
+    }
+    let delay = *[250, 500, 1000, 2000, 2000].get(*retries)?;
+    *retries += 1;
+    Some(delay)
 }
 
 impl Ctx {
+    fn register_icon(&self, hwnd: HWND) {
+        // 资源管理器重建时可能先广播、后就绪。只在登记失败时短暂重试。
+        unsafe { let _ = KillTimer(hwnd, TIMER_ICON); }
+        let added = add_icon(hwnd, self.hicon);
+        self.added.store(added, Ordering::Relaxed);
+        self.adds.fetch_add(1, Ordering::Relaxed);
+        let mut retries = self.retries.get();
+        let delay = icon_retry_delay(&mut retries, added);
+        if added {
+            unsafe { let _ = PostMessageW(hwnd, WM_TRAY_NOTIFY, WPARAM(0), LPARAM(0)); }
+        } else if !delay.is_some_and(|ms| unsafe { SetTimer(hwnd, TIMER_ICON, ms, None) != 0 }) {
+            self.resend.take();
+            while self.notices.try_recv().is_ok() {}
+            retries = 0;
+        }
+        self.retries.set(retries);
+    }
+
     fn state(&self) -> State {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -93,7 +159,7 @@ pub enum Event {
     OpenDownloads,
     OpenCalendar,
     ToggleMinimal,
-    ToggleAutostart,
+    SetAutostart(bool),
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -183,8 +249,11 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-fn popup_menu(state: State) -> windows::core::Result<HMENU> {
-    let text = labels();
+fn popup_menu(state: State, autostart: AutostartState) -> windows::core::Result<HMENU> {
+    let mut text = labels();
+    if autostart == AutostartState::DisabledByWindows {
+        text[0] = crate::tr!("开机启动（Windows 已禁用）", "Launch at startup (disabled in Windows)");
+    }
     let wide: Vec<Vec<u16>> = text.iter().map(|s| wide(s)).collect();
     unsafe {
         let menu = CreatePopupMenu()?;
@@ -198,7 +267,7 @@ fn popup_menu(state: State) -> windows::core::Result<HMENU> {
                 MF_STRING
             }
         };
-        append(check(state.autostart), CMD_START, PCWSTR(wide[0].as_ptr()));
+        append(check(autostart == AutostartState::On), CMD_START, PCWSTR(wide[0].as_ptr()));
         append(check(state.pet), CMD_MASCOT, PCWSTR(wide[1].as_ptr()));
         append(check(state.minimal), CMD_MINIMAL, PCWSTR(wide[2].as_ptr()));
         append(MF_SEPARATOR, 0, PCWSTR::null());
@@ -234,11 +303,12 @@ fn menu_items(menu: HMENU) -> Vec<(String, bool, bool)> {
 }
 
 fn about() {
-    let text = wide(&format!(
-        "岛仔 {}\n\nWindows 桌面灵动岛小助手\n退出请右键托盘图标，选择「退出」。",
-        env!("CARGO_PKG_VERSION")
+    let text = wide(&crate::tr!(
+        "岛仔 {version}\n\nWindows 桌面灵动岛小助手\n退出请右键托盘图标，选择「退出」。",
+        "Daozai {version}\n\nA desktop island for Windows.\nTo quit, right-click the tray icon and select Quit.";
+        version=env!("CARGO_PKG_VERSION")
     ));
-    let title = wide("关于岛仔");
+    let title = wide(crate::tr!("关于岛仔", "About Daozai"));
     unsafe {
         MessageBoxW(
             None,
@@ -249,14 +319,14 @@ fn about() {
     }
 }
 
-fn dump_menu(hwnd: HWND, ctx: &Ctx, menu: HMENU) {
+fn dump_menu(hwnd: HWND, ctx: &Ctx, menu: HMENU, autostart: AutostartState) {
     if let Ok(path) = std::env::var("DAOZAI_TRAY_DUMP") {
         let state = ctx.state();
         let mut body = String::new();
         body.push_str(&format!("hwnd=0x{:X}\n", hwnd.0 as usize));
         body.push_str(&format!("icon_added={}\n", ctx.added.load(Ordering::Relaxed)));
         body.push_str(&format!("icon_adds={}\n", ctx.adds.load(Ordering::Relaxed)));
-        body.push_str(&format!("autostart={}\n", state.autostart));
+        body.push_str(&format!("autostart={}\n", autostart == AutostartState::On));
         body.push_str(&format!("pet={}\nminimal={}\n", state.pet, state.minimal));
         for (i, (text, checked, sep)) in menu_items(menu).into_iter().enumerate() {
             if sep {
@@ -269,9 +339,24 @@ fn dump_menu(hwnd: HWND, ctx: &Ctx, menu: HMENU) {
     }
 }
 
+fn menu_event(command: u32, autostart: AutostartState) -> Option<Event> {
+    Some(match command {
+        CMD_START => Event::SetAutostart(autostart != AutostartState::On),
+        CMD_MASCOT => Event::TogglePet,
+        CMD_MINIMAL => Event::ToggleMinimal,
+        CMD_SETTINGS => Event::OpenSettings,
+        CMD_RECORDER => Event::OpenRecorder,
+        CMD_TRANSFER => Event::OpenTransfer,
+        CMD_MIXER => Event::OpenMixer,
+        CMD_DOWNLOADS => Event::OpenDownloads,
+        _ => return None,
+    })
+}
+
 fn show_menu_at(hwnd: HWND, ctx: &Ctx, x: i32, y: i32) {
-    let Ok(menu) = popup_menu(ctx.state()) else { return };
-    dump_menu(hwnd, ctx, menu);
+    let autostart = autostart_status();
+    let Ok(menu) = popup_menu(ctx.state(), autostart) else { return };
+    dump_menu(hwnd, ctx, menu, autostart);
     unsafe {
         // 不先给前台，菜单会因为焦点切换立刻消失
         let _ = SetForegroundWindow(hwnd);
@@ -290,28 +375,18 @@ fn show_menu_at(hwnd: HWND, ctx: &Ctx, x: i32, y: i32) {
         // 收尾：让菜单彻底消失
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        match cmd {
-            CMD_START => {
-                let _ = ctx.tx.send(Event::ToggleAutostart);
+        if let Some(event) = menu_event(cmd, autostart) {
+            let _ = ctx.tx.send(event);
+        } else {
+            match cmd {
+                CMD_ABOUT => about(),
+                CMD_EXIT => {
+                    (ctx.before_exit)();
+                    remove_icon(hwnd);
+                    ExitProcess(0);
+                }
+                _ => {}
             }
-            CMD_MASCOT => {
-                let _ = ctx.tx.send(Event::TogglePet);
-            }
-            CMD_MINIMAL => {
-                let _ = ctx.tx.send(Event::ToggleMinimal);
-            }
-            CMD_SETTINGS => {let _=ctx.tx.send(Event::OpenSettings);}
-            CMD_RECORDER => {let _=ctx.tx.send(Event::OpenRecorder);}
-            CMD_TRANSFER => {let _=ctx.tx.send(Event::OpenTransfer);}
-            CMD_MIXER => {let _=ctx.tx.send(Event::OpenMixer);}
-            CMD_DOWNLOADS => {let _=ctx.tx.send(Event::OpenDownloads);}
-            CMD_ABOUT => about(),
-            CMD_EXIT => {
-                (ctx.before_exit)();
-                remove_icon(hwnd);
-                ExitProcess(0);
-            }
-            _ => {}
         }
     }
 }
@@ -341,8 +416,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg == WM_APP+4 {return LRESULT(ctx.tx.send(Event::OpenSettings).is_ok() as isize);}
     if msg == WM_APP+5 {return LRESULT(ctx.tx.send(Event::OpenCalendar).is_ok() as isize);}
     if msg == WM_TRAY_DUMP {
-        if let Ok(menu) = popup_menu(ctx.state()) {
-            dump_menu(hwnd, ctx, menu);
+        let autostart = autostart_status();
+        if let Ok(menu) = popup_menu(ctx.state(), autostart) {
+            dump_menu(hwnd, ctx, menu, autostart);
             unsafe {
                 let _ = DestroyMenu(menu);
             }
@@ -354,13 +430,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
-        let added = add_icon(hwnd, ctx.hicon);
-        ctx.added.store(added, Ordering::Relaxed);
-        ctx.adds.fetch_add(1, Ordering::Relaxed);
+        ctx.retries.set(0);
+        ctx.register_icon(hwnd);
         return LRESULT(0);
     }
     match msg {
+        WM_TRAY_NOTIFY => {
+            if ctx.added.load(Ordering::Relaxed) {
+                if let Some(failed) = flush_notices(&ctx.notices, ctx.resend.take(), |n| n.show(hwnd)) {
+                    ctx.resend.set(Some(failed));
+                    ctx.register_icon(hwnd);
+                }
+            } else if ctx.retries.get() == 0 {
+                ctx.register_icon(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ICON => {
+            if ctx.retries.get() != 0 { ctx.register_icon(hwnd); }
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            let _ = KillTimer(hwnd, TIMER_ICON);
             remove_icon(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -376,6 +467,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub struct Tray {
     hwnd: HWND,
     events: Receiver<Event>,
+    notices: SyncSender<TrayNotice>,
     state: Arc<Mutex<State>>,
     _thread: JoinHandle<()>,
 }
@@ -393,6 +485,7 @@ impl Tray {
     pub(crate) fn start_with_exit(state: State,before_exit:impl Fn()+Send+'static) -> Option<Self> {
         let shared = Arc::new(Mutex::new(state));
         let (event_tx, event_rx) = channel();
+        let (notice_tx, notice_rx) = sync_channel(8);
         let (ready_tx, ready_rx) = channel();
         let thread_state = shared.clone();
         let thread = std::thread::Builder::new()
@@ -449,13 +542,18 @@ impl Tray {
                     hicon,
                     added: AtomicBool::new(false),
                     adds: AtomicU32::new(0),
+                    retries: std::cell::Cell::new(0),
+                    notices: notice_rx,
+                    resend: std::cell::Cell::new(None),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-                let added = add_icon(hwnd, hicon);
-                (*ctx_ptr).added.store(added, Ordering::Relaxed);
-                (*ctx_ptr).adds.store(1, Ordering::Relaxed);
-                let _ = ready_tx.send(Ok((hwnd.0 as isize, added)));
+                // 先交回窗口句柄，避免等待 Explorer 响应时启动方超时丢掉托盘线程。
+                if ready_tx.send(Ok(hwnd.0 as isize)).is_ok() {
+                    (*ctx_ptr).register_icon(hwnd);
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
 
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -470,7 +568,7 @@ impl Tray {
             Ok(t) => t,
             Err(_) => return None,
         };
-        let (hwnd, _added) = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        let hwnd = match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 eprintln!("tray: {e}");
@@ -481,7 +579,7 @@ impl Tray {
                 return None;
             }
         };
-        Some(Self { hwnd: HWND(hwnd as *mut _), events: event_rx, state: shared, _thread: thread })
+        Some(Self { hwnd: HWND(hwnd as *mut _), events: event_rx, notices: notice_tx, state: shared, _thread: thread })
     }
 
     #[allow(dead_code)]
@@ -490,11 +588,10 @@ impl Tray {
     }
 
     pub fn notify(&self,title:&str,body:&str,sound:bool) {
-        let mut nid=NOTIFYICONDATAW {cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:self.hwnd,uID:TRAY_UID,uFlags:NIF_INFO,dwInfoFlags:NIIF_INFO,..Default::default()};
-        fill_tip(&mut nid.szInfoTitle,title);fill_tip(&mut nid.szInfo,body);
-        // NIIF_NOSOUND，默认安静提醒。
-        if !sound {nid.dwInfoFlags.0|=0x10;}
-        unsafe{let _=Shell_NotifyIconW(NIM_MODIFY,&nid);}
+        let notice = TrayNotice { title:title.into(), body:body.into(), sound, queued:std::time::Instant::now() };
+        if self.notices.try_send(notice).is_ok() {
+            unsafe { let _ = PostMessageW(self.hwnd, WM_TRAY_NOTIFY, WPARAM(0), LPARAM(0)); }
+        }
     }
     pub fn sync(&self, state: State) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -547,16 +644,16 @@ pub fn single_instance() -> bool {
     }
 }
 
-fn run_key() -> Option<HKEY> {
+fn run_key(user: HKEY) -> Option<HKEY> {
     unsafe {
         let mut key = HKEY::default();
         let rc = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            user,
             RUN_KEY,
             0,
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            KEY_SET_VALUE,
             None,
             &mut key,
             None,
@@ -565,37 +662,78 @@ fn run_key() -> Option<HKEY> {
     }
 }
 
-pub fn autostart_enabled() -> bool {
+fn registered_autostart_path(user: HKEY) -> Option<std::path::PathBuf> {
+    let mut value = [0u16; RUN_COMMAND_MAX + 1];
+    let mut size = std::mem::size_of_val(&value) as u32;
     unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &mut key).0 != 0 {
-            return false;
-        }
-        let mut size = 0u32;
-        let rc = RegQueryValueExW(key, RUN_VALUE, None, None, None, Some(&mut size));
-        let _ = RegCloseKey(key);
-        rc.0 == 0 && size > 0
+        RegGetValueW(user, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None,
+            Some(value.as_mut_ptr().cast()), Some(&mut size)).ok().ok()?;
+    }
+    let length = value.iter().position(|&unit| unit == 0)?;
+    let command = String::from_utf16(&value[..length]).ok()?;
+    let command = command.trim();
+    let path = match command.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"')?.0,
+        None => command,
+    };
+    let path = std::path::PathBuf::from(path);
+    path.is_absolute().then_some(path)
+}
+
+fn autostart_status_for(user: HKEY) -> AutostartState {
+    let Some(path) = registered_autostart_path(user) else { return AutostartState::Off };
+    let mut approval = [0u8; 12];
+    let mut size = approval.len() as u32;
+    // Windows 单独保存启动应用的启用状态。仅识别已知禁用值，交由系统设置修改。
+    let rc = unsafe {
+        RegGetValueW(user, STARTUP_APPROVED_RUN, RUN_VALUE, RRF_RT_REG_BINARY, None,
+            Some(approval.as_mut_ptr().cast()), Some(&mut size))
+    };
+    if rc.0 == 0 && size == 12 && matches!(approval[..4], [3 | 7, 0, 0, 0]) {
+        AutostartState::DisabledByWindows
+    } else if path.is_file() {
+        AutostartState::On
+    } else {
+        AutostartState::Off
     }
 }
 
+pub fn autostart_status() -> AutostartState {
+    autostart_status_for(HKEY_CURRENT_USER)
+}
+
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    set_autostart_for(HKEY_CURRENT_USER, on)
+}
+
+fn set_autostart_for(user: HKEY, on: bool) -> Result<(), String> {
     unsafe {
         if on {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            if registered_autostart_path(user).as_ref() == Some(&exe) {
+                return Ok(());
+            }
             let value = format!("\"{}\"", exe.display());
             let utf16 = wide(&value);
+            if utf16.len() > RUN_COMMAND_MAX + 1 {
+                return Err(crate::tr!("程序路径过长，无法设为开机启动", "The app path is too long for Windows startup").into());
+            }
             let bytes = std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2);
-            let key = run_key().ok_or_else(|| "打不开 HKCU\\Run".to_string())?;
+            let key = run_key(user).ok_or_else(|| crate::tr!("无法打开 Windows 启动项", "Could not access Windows startup entries").to_string())?;
             let rc = RegSetValueExW(key, RUN_VALUE, 0, REG_SZ, Some(bytes));
             let _ = RegCloseKey(key);
             if rc.0 != 0 {
-                return Err(format!("写 HKCU\\Run 失败：{}", rc.0));
+                return Err(crate::tr!("无法登记 Windows 启动项（{}）", "Could not register the Windows startup entry ({})"; rc.0));
             }
         } else {
             let mut key = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut key).0 == 0 {
-                let _ = RegDeleteValueW(key, RUN_VALUE);
+            let mut rc = RegOpenKeyExW(user, RUN_KEY, 0, KEY_SET_VALUE, &mut key);
+            if rc.0 == 0 {
+                rc = RegDeleteValueW(key, RUN_VALUE);
                 let _ = RegCloseKey(key);
+            }
+            if rc.0 != 0 && rc != ERROR_FILE_NOT_FOUND {
+                return Err(crate::tr!("无法移除 Windows 启动项（{}）", "Could not remove the Windows startup entry ({})"; rc.0));
             }
         }
     }
@@ -605,6 +743,96 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_notices_preserve_order_retry_once_and_skip_stale_items() {
+        let (tx, rx) = sync_channel(3);
+        for (title, age) in [("过期", 12), ("喝水", 0), ("久坐", 0)] {
+            tx.send(TrayNotice { title:title.into(), body:String::new(), sound:false,
+                queued:std::time::Instant::now() - Duration::from_secs(age) }).unwrap();
+        }
+        let mut sent = Vec::new();
+        let mut send = |n: &TrayNotice| { sent.push(n.title.clone()); n.title != "喝水" };
+        let retry = flush_notices(&rx, None, &mut send);
+        assert!(retry.is_some());
+        assert!(flush_notices(&rx, retry, &mut send).is_none());
+        assert_eq!(sent, ["喝水", "喝水", "久坐"]);
+    }
+
+    #[test]
+    fn failed_tray_registration_retries_only_until_success_or_limit() {
+        let mut retries = 0;
+        let delays: Vec<_> = (0..7).map(|_| icon_retry_delay(&mut retries, false)).collect();
+        assert_eq!(delays, [Some(250), Some(500), Some(1000), Some(2000), Some(2000), None, None]);
+        assert_eq!(icon_retry_delay(&mut retries, true), None);
+        assert_eq!(retries, 0);
+        assert_eq!(icon_retry_delay(&mut retries, false), Some(250));
+    }
+
+    #[test]
+    fn autostart_registry_tracks_windows_and_replaces_missing_target() {
+        use windows::Win32::System::Registry::{
+            RegDeleteTreeW, KEY_ALL_ACCESS, REG_BINARY, REG_OPTION_VOLATILE,
+        };
+
+        let name = wide(&format!("Software\\DaozaiAutostartTests-{}", std::process::id()));
+        let name = PCWSTR(name.as_ptr());
+        let create = |parent, path| {
+            let mut key = HKEY::default();
+            unsafe {
+                RegCreateKeyExW(parent, path, 0, PCWSTR::null(), REG_OPTION_VOLATILE,
+                    KEY_ALL_ACCESS, None, &mut key, None).ok().unwrap();
+            }
+            key
+        };
+        let user = create(HKEY_CURRENT_USER, name);
+        let run = create(user, RUN_KEY);
+        let approval = create(user, STARTUP_APPROVED_RUN);
+        let result = std::panic::catch_unwind(|| {
+            assert_eq!(autostart_status_for(user), AutostartState::Off);
+            set_autostart_for(user, true).unwrap();
+            assert_eq!(autostart_status_for(user), AutostartState::On);
+
+            let exe = std::env::current_exe().unwrap();
+            let old_command = wide(&format!("\"{}\"", exe.join("moved.exe").display()));
+            let old_bytes = unsafe {
+                std::slice::from_raw_parts(old_command.as_ptr().cast(), old_command.len() * 2)
+            };
+            unsafe { RegSetValueExW(run, RUN_VALUE, 0, REG_SZ, Some(old_bytes)).ok().unwrap() };
+            assert_eq!(autostart_status_for(user), AutostartState::Off);
+            set_autostart_for(user, true).unwrap();
+            assert_eq!(registered_autostart_path(user).unwrap(), exe);
+
+            let set_approval = |state| {
+                let mut data = [0u8; 12];
+                data[0] = state;
+                unsafe { RegSetValueExW(approval, RUN_VALUE, 0, REG_BINARY, Some(&data)).ok().unwrap() };
+            };
+            for disabled in [3, 7] {
+                set_approval(disabled);
+                assert_eq!(autostart_status_for(user), AutostartState::DisabledByWindows);
+                set_autostart_for(user, true).unwrap();
+                assert_eq!(autostart_status_for(user), AutostartState::DisabledByWindows);
+                set_autostart_for(user, false).unwrap();
+                assert_eq!(autostart_status_for(user), AutostartState::Off);
+                set_autostart_for(user, true).unwrap();
+                assert_eq!(autostart_status_for(user), AutostartState::DisabledByWindows);
+            }
+            set_approval(2);
+            assert_eq!(autostart_status_for(user), AutostartState::On);
+            set_autostart_for(user, false).unwrap();
+            assert_eq!(autostart_status_for(user), AutostartState::Off);
+        });
+        unsafe {
+            let _ = RegCloseKey(run);
+            let _ = RegCloseKey(approval);
+            let _ = RegCloseKey(user);
+            RegDeleteTreeW(HKEY_CURRENT_USER, name).ok().unwrap();
+        }
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
 
     #[test]
     fn repeated_launch_requests_settings_or_calendar() {
@@ -618,12 +846,12 @@ mod tests {
 
     #[test]
     fn menu_order_checks_and_separator() {
-        for (state, want) in [
-            (State { pet: false, minimal: false, autostart: false }, [false, false, false]),
-            (State { pet: true, minimal: false, autostart: true }, [true, true, false]),
-            (State { pet: false, minimal: true, autostart: false }, [false, false, true]),
+        for (state, autostart, want) in [
+            (State::default(), AutostartState::Off, [false, false, false]),
+            (State { pet: true, ..Default::default() }, AutostartState::On, [true, true, false]),
+            (State { minimal: true, ..Default::default() }, AutostartState::Off, [false, false, true]),
         ] {
-            let menu = popup_menu(state).expect("创建菜单");
+            let menu = popup_menu(state, autostart).expect("创建菜单");
             let items = menu_items(menu);
             assert_eq!(items.len(), 11, "10 项 + 1 分隔线");
             assert!(items[3].2, "第 4 项是分隔线");
@@ -634,11 +862,28 @@ mod tests {
                 let _ = DestroyMenu(menu);
             }
         }
+        let menu = popup_menu(State::default(), AutostartState::DisabledByWindows).unwrap();
+        let items = menu_items(menu);
+        assert_eq!(items[0], ("开机启动（Windows 已禁用）".into(), false, false));
+        unsafe { let _ = DestroyMenu(menu); }
     }
 
     #[test]
-    fn labels_are_fixed_chinese() {
+    fn tray_menu_still_opens_settings() {
+        let menu = popup_menu(State::default(), AutostartState::Off).unwrap();
+        let settings = menu_items(menu).iter().position(|item| item.0 == "设置…").unwrap();
+        let command = unsafe { GetMenuItemID(menu, settings as i32) };
+        unsafe { let _ = DestroyMenu(menu); }
+        assert_eq!(menu_event(command, AutostartState::Off), Some(Event::OpenSettings));
+    }
+
+    #[test]
+    fn labels_follow_the_interface_language() {
         assert_eq!(labels(), ["开机启动", "吉祥物", "极简刘海", "关于岛仔", "退出", "设置…", "录屏", "文件互传", "声音", "浏览器下载"]);
+        crate::locale::set(crate::locale::Language::English);
+        let english = labels();
+        crate::locale::set(crate::locale::Language::Chinese);
+        assert_eq!(english, ["Launch at startup", "Mascot", "Minimal notch", "About Daozai", "Quit", "Settings…", "Recording", "File transfer", "Sound", "Browser downloads"]);
     }
 
     #[test]

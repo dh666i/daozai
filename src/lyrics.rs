@@ -66,10 +66,20 @@ fn write_negative(path:&std::path::Path,plain:Option<&Lyrics>) {
     let _=crate::model::atomic_write(&negative_path(path),raw.as_bytes());
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LyricsLine {
     pub t: f32,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) spans: Vec<TimedSpan>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct TimedSpan {
+    pub from: usize,
+    pub to: usize,
+    pub start_ms: u32,
+    pub end_ms: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -88,15 +98,21 @@ pub enum FetchError {
 impl FetchError {
     pub fn label(&self)->&'static str {
         match self {
-            Self::Unavailable(_)=>"暂未获取歌词，请重试",
-            Self::NotFound=>"未找到匹配歌词",
-            Self::InvalidResponse(_)=>"歌词响应异常",
+            Self::Unavailable(_)=>crate::tr!("暂未获取歌词，请重试", "Lyrics unavailable. Try again."),
+            Self::NotFound=>crate::tr!("未找到匹配歌词", "No matching lyrics found"),
+            Self::InvalidResponse(_)=>crate::tr!("歌词响应异常", "Invalid lyrics response"),
             Self::IncompleteMetadata=>"播放器未提供完整歌曲信息",
         }
     }
 }
 
 impl Lyrics {
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn line_end(&self,index:usize,fallback:f32)->f32 {
+        let start=self.lines[index].t;
+        self.lines.iter().skip(index+1).find(|line|line.t>start).map_or(fallback,|line|line.t)
+    }
+
     /// 返回当前时间点应显示的行号。
     pub fn index_at(&self, secs: f32) -> Option<usize> {
         self.lines.iter().rposition(|line|line.t<=secs)
@@ -116,7 +132,30 @@ fn parse_time(tag: &str) -> Option<f32> {
 }
 
 pub fn parse_lrc(raw: &str) -> Lyrics {
+    let mut lyrics = parse_lrc_without_file_offset(raw);
+    if lyrics.synced {
+        let offset = lrc_file_offset_ms(raw.trim_start_matches('\u{feff}')) as f32 / 1000.0;
+        if offset != 0.0 {
+            for line in &mut lyrics.lines { line.t = (line.t - offset).max(0.0); }
+        }
+    }
+    lyrics
+}
+
+fn lrc_file_offset_ms(raw: &str) -> i32 {
+    // LRC 的正值表示提前显示。仅接受独立元数据行，忽略异常大的偏移。
+    raw.lines().find_map(|line| {
+        let tag = line.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let (key, value) = tag.split_once(':')?;
+        if !key.eq_ignore_ascii_case("offset") { return None; }
+        let ms = value.trim().parse::<i32>().ok()?;
+        (ms.unsigned_abs() <= 60_000).then_some(ms)
+    }).unwrap_or_default()
+}
+
+pub(crate) fn parse_lrc_without_file_offset(raw: &str) -> Lyrics {
     if raw.len()>MAX_TEXT{return rejected_lyrics();}
+    let raw = raw.trim_start_matches('\u{feff}');
     let mut lines = Vec::new();
     let mut copied=0usize;
     for line in raw.lines() {
@@ -139,7 +178,7 @@ pub fn parse_lrc(raw: &str) -> Lyrics {
             continue;
         }
         for t in times {
-            lines.push(LyricsLine { t, text: body.to_string() });
+            lines.push(LyricsLine { t, text: body.to_string(), spans: Vec::new() });
         }
     }
     lines.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -154,13 +193,74 @@ fn quality_lyrics_keep_brackets_in_the_actual_text() {
     assert_eq!(parsed.lines.len(),3);
 }
 
+#[cfg(test)]
+mod lrc_offset_regression {
+    use super::*;
+
+    #[test]
+    fn file_offset_applies_once_to_every_timestamp_in_the_expected_direction() {
+        for (offset, first, second) in [("+350", 9.65, 19.65), ("-350", 10.35, 20.35), ("0", 10.0, 20.0)] {
+            let raw = format!("\u{feff}[00:20.00]second\n[00:10.00]first\n[OFFSET: {offset}]\n");
+            let lyrics = parse_lrc(&raw);
+            assert!(lyrics.synced);
+            assert_eq!(lyrics.lines.len(), 2);
+            assert!((lyrics.lines[0].t - first).abs() < 0.0001);
+            assert!((lyrics.lines[1].t - second).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn invalid_offset_and_inline_brackets_keep_existing_behavior() {
+        for header in ["", "[offset:bad]\n", "[offset:-2147483648]\n", "[offset:+60001]\n"] {
+            let lyrics = parse_lrc(&format!("{header}[00:01.00]歌词[offset:350]\n[00:02.00]"));
+            assert_eq!(lyrics.lines.len(), 2);
+            assert_eq!((lyrics.lines[0].t, lyrics.lines[1].t), (1.0, 2.0));
+            assert_eq!(lyrics.lines[0].text, "歌词[offset:350]");
+            assert!(lyrics.lines[1].text.is_empty());
+        }
+    }
+
+    #[test]
+    fn clamped_early_lines_keep_playback_order_and_blank_markers() {
+        let lyrics = parse_lrc("[offset:+500]\n[00:00.20]later\n[00:00.10]earlier\n[00:01.00]");
+        assert_eq!((lyrics.lines[0].t, lyrics.lines[1].t, lyrics.lines[2].t), (0.0, 0.0, 0.5));
+        assert_eq!(lyrics.lines[lyrics.index_at(0.0).unwrap()].text, "later");
+        assert!(lyrics.lines[2].text.is_empty());
+    }
+
+    #[test]
+    fn krc_keeps_native_timeline_even_when_using_lrc_compatible_lines() {
+        let krc = parse_krc("[offset:350]\n[1000,1000]<0,500,0>原生");
+        let fallback = parse_krc("[offset:350]\n[00:01.00]回退");
+        assert_eq!(krc.lines[0].t, 1.0);
+        assert_eq!(fallback.lines[0].t, 1.0);
+        assert!((parse_lrc("[offset:350]\n[00:01.00]LRC").lines[0].t - 0.65).abs() < 0.0001);
+    }
+
+    #[test]
+    fn cache_roundtrips_without_reapplying_offset_or_losing_minute_boundary() {
+        let fixture = std::env::temp_dir().join(format!("daozai-lyrics-offset-{}", std::process::id()));
+        let path = fixture.join("calibrated.lrc");
+        let lyrics = parse_lrc("[offset:350]\n[00:10.00]calibrated\n[01:00.3499]boundary");
+        write_cache(&path, &lyrics);
+        let cached = read_cache(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&fixture);
+        let cached = cached.expect("cached lyrics");
+        assert_eq!(cached.lines.len(), 2);
+        assert!((cached.lines[0].t - 9.65).abs() < 0.0001);
+        assert_eq!(cached.lines[1].t, 60.0);
+        assert_eq!(cached.lines[1].text, "boundary");
+    }
+}
+
 /// 纯文本没有同步时间，保留正文但不伪造逐行时间戳。
 pub fn from_plain(raw: &str) -> Lyrics {
     if raw.len()>MAX_TEXT || raw.lines().count()>MAX_LINES || raw.lines().any(|line|line.len()>MAX_LINE_TEXT){return rejected_lyrics();}
     let lines: Vec<LyricsLine> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| LyricsLine { t: 0.0, text: l.trim().to_string() })
+        .map(|l| LyricsLine { t: 0.0, text: l.trim().to_string(), spans: Vec::new() })
         .collect();
     Lyrics { lines, synced: false }
 }
@@ -200,7 +300,41 @@ pub(crate) fn log_native(source:&str,track:&str,artist:&str,outcome:&str,elapsed
     crate::resources::append_log(&crate::model::config_dir().join("diagnostics"),"lyrics.log",&line);
 }
 
-/// 返回歌词及是否仍需等待酷狗缓存；等待期间复用已有歌词，不重复访问在线服务。
+/// 播放器可能在在线查询之后才写好缓存。缺少定位文件所需的歌曲信息时不安排复查。
+pub(crate) enum PlayerCache {
+    Kugou,
+    #[cfg(windows)]
+    Bodian(u64),
+    #[cfg(windows)]
+    Kuwo,
+}
+
+impl PlayerCache {
+    pub(crate) fn for_song(source:&str,artist:&str,song_id:Option<u64>)->Option<Self>{
+        if source.to_ascii_lowercase().contains("kugou"){return Some(Self::Kugou);}
+        #[cfg(windows)]
+        if source.eq_ignore_ascii_case("bodian_pc.exe"){return song_id.filter(|id|*id!=0).map(Self::Bodian);}
+        #[cfg(windows)]
+        if source.eq_ignore_ascii_case("kwmusic.exe") && !artist.is_empty(){return Some(Self::Kuwo);}
+        #[cfg(not(windows))]
+        let _=(artist,song_id);
+        None
+    }
+
+    pub(crate) fn read(self,track:&str,artist:&str,duration:f64)->Option<Lyrics>{
+        let (player,lyrics)=match self {
+            Self::Kugou=>("酷狗",kugou_cache::read(track,artist,duration)),
+            #[cfg(windows)]
+            Self::Bodian(id)=>("波点",crate::smtc::bodian::read_lyrics(id)),
+            #[cfg(windows)]
+            Self::Kuwo=>("酷我",crate::smtc::kuwo::read_lyrics(track,artist)),
+        };
+        trace(||format!("{player}本地:{}",if lyrics.is_some(){"命中"}else{"无"}));
+        lyrics
+    }
+}
+
+/// 返回歌词及是否仍需等待播放器缓存；等待期间复用已有歌词，不重复访问在线服务。
 pub fn fetch_for_display(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>,cached:Option<Lyrics>)->Result<(Lyrics,bool),FetchError>{
     fetch_for_display_with(source,track,artist,duration,song_id,cached,false)
 }
@@ -211,19 +345,8 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
     let _skip=SkipNegative::set(manual);
     let started=std::time::Instant::now();
     let result=(||{
-        if source.to_ascii_lowercase().contains("kugou"){
-            if let Some(lyrics)=kugou_cache::read(track,artist,duration){trace(||"酷狗本地:命中".into());return Ok((lyrics,false));}
-            trace(||"酷狗本地:无".into());
-            return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
-        }
-        #[cfg(windows)]
-        if source.eq_ignore_ascii_case("bodian_pc.exe") {
-            if let Some(lyrics)=song_id.and_then(crate::smtc::bodian::read_lyrics){trace(||"波点本地:命中".into());return Ok((lyrics,false));}
-            return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
-        }
-        #[cfg(windows)]
-        if source.eq_ignore_ascii_case("kwmusic.exe") {
-            if let Some(lyrics)=crate::smtc::kuwo::read_lyrics(track,artist){trace(||"酷我本地:命中".into());return Ok((lyrics,false));}
+        if let Some(cache)=PlayerCache::for_song(source,artist,song_id){
+            if let Some(lyrics)=cache.read(track,artist,duration){return Ok((lyrics,false));}
             return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
         }
         fetch_for_source(source,track,artist,duration,song_id).map(|lyrics|(lyrics,false))
@@ -240,18 +363,13 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
 
 /// 原生缓存优先；未缓存的新歌仍可使用已有在线来源。
 pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>)->Result<Lyrics,FetchError> {
-    #[cfg(windows)]
-    if source.eq_ignore_ascii_case("kwmusic.exe") {
-        if let Some(lyrics)=crate::smtc::kuwo::read_lyrics(track,artist){trace(||"酷我本地:命中".into());return Ok(lyrics);}
-    }
-    #[cfg(windows)]
-    if source.eq_ignore_ascii_case("bodian_pc.exe") {
-        if let Some(lyrics)=song_id.and_then(crate::smtc::bodian::read_lyrics){trace(||"波点本地:命中".into());return Ok(lyrics);}
+    if let Some(cache)=PlayerCache::for_song(source,artist,song_id) {
+        if let Some(lyrics)=cache.read(track,artist,duration){return Ok(lyrics);}
     }
     if source.to_ascii_lowercase().contains("qqmusic") {
         let common=cache_path(track,artist,duration);
         let path=common.parent().unwrap().join("qqmusic").join(common.file_name().unwrap());
-        if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}
+        if let Some(lyrics)=duration_cache(&path,track,artist,duration){trace(||"本地缓存:命中".into());return Ok(lyrics);}
         if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return remembered;}
         let preferred=fetch_qqmusic("https://c.y.qq.com",track,artist,duration);
         trace(||format!("QQ音乐:{}",outcome(&preferred)));
@@ -265,9 +383,6 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
             (Ok(lyrics),_)|(_,Ok(lyrics))=>Ok(lyrics),
             (Err(FetchError::NotFound),Err(error))|(Err(error),_)=>Err(error),
         };
-    }
-    if source.to_ascii_lowercase().contains("kugou"){
-        if let Some(lyrics)=kugou_cache::read(track,artist,duration){return Ok(lyrics);}
     }
     if source.eq_ignore_ascii_case("cloudmusic.exe"){
         if let Some(id)=song_id.filter(|id|*id>0){
@@ -309,24 +424,45 @@ fn parse_krc(raw:&str)->Lyrics {
     static WORD_TAG:std::sync::OnceLock<regex::Regex>=std::sync::OnceLock::new();
     // 本地歌词会被轮询读取，正则只编译一次。
     let line_tag=LINE_TAG.get_or_init(||regex::Regex::new(r"^\[(\d+),(\d+)\]").unwrap());
-    let word_tag=WORD_TAG.get_or_init(||regex::Regex::new(r"<\d+,\d+,\d+>").unwrap());
+    let word_tag=WORD_TAG.get_or_init(||regex::Regex::new(r"<(\d+),(\d+),\d+>").unwrap());
     let mut timed=Vec::new();
     for line in raw.lines() {
         let Some(c)=line_tag.captures(line) else{continue;};
         let (Ok(start),Ok(length))=(c[1].parse::<u32>(),c[2].parse::<u32>()) else{continue;};
         let Some(end)=start.checked_add(length).filter(|end|*end<=86_400_000) else{continue;};
-        let text=word_tag.replace_all(&line[c.get(0).unwrap().end()..],"").trim().to_string();
+        let body=&line[c.get(0).unwrap().end()..];
+        let text=word_tag.replace_all(body,"");
+        let leading=text.len()-text.trim_start().len();
+        let text=text.trim().to_owned();
         if text.len()>MAX_LINE_TEXT{return rejected_lyrics();}
-        timed.push((start,end,text));
+        let mut tags=word_tag.captures_iter(body).peekable();
+        let mut offset=tags.peek().map_or(0, |tag|tag.get(0).unwrap().start());
+        let mut spans=Vec::new();
+        while let Some(tag)=tags.next() {
+            let from=tag.get(0).unwrap().end();
+            let to=tags.peek().map_or(body.len(), |next|next.get(0).unwrap().start());
+            let begin=offset.saturating_sub(leading).min(text.len());
+            offset+=to-from;
+            let finish=offset.saturating_sub(leading).min(text.len());
+            let range=tag[1].parse::<u32>().ok().zip(tag[2].parse::<u32>().ok())
+                .and_then(|(relative,len)|start.checked_add(relative).zip((len>0).then_some(len)))
+                .and_then(|(a,len)|a.checked_add(len).filter(|b|*b<=end).map(|b|(a,b)));
+            if let Some((a,b))=range.filter(|_|begin<finish) {
+                spans.push(TimedSpan{from:begin,to:finish,start_ms:a,end_ms:b});
+            }
+        }
+        if !valid_spans(&text,&spans) { spans.clear(); }
+        timed.push((start,end,text,spans));
     }
-    if timed.is_empty(){return parse_lrc(raw);}
+    // KRC 的原生偏移由来源自行处理（如酷狗），不能在 LRC 回退中再按 LRC 方向应用。
+    if timed.is_empty(){return parse_lrc_without_file_offset(raw);}
     timed.sort_by_key(|line|line.0);
     let mut lines=Vec::new();
-    for (i,(start,end,text)) in timed.iter().enumerate() {
-        lines.push(LyricsLine{t:*start as f32/1000.0,text:text.clone()});
+    for (i,(start,end,text,spans)) in timed.iter().enumerate() {
+        lines.push(LyricsLine{t:*start as f32/1000.0,text:text.clone(),spans:spans.clone()});
         // 短暂换气保留上一句，只在至少 3 秒的间奏或尾奏清空歌词。
         if end>start && timed.get(i+1).is_none_or(|next|next.0.saturating_sub(*end)>=3000) {
-            lines.push(LyricsLine{t:*end as f32/1000.0,text:String::new()});
+            lines.push(LyricsLine{t:*end as f32/1000.0,text:String::new(),spans:Vec::new()});
         }
     }
     Lyrics{synced:lines.iter().any(|line|!line.text.is_empty()),lines}
@@ -349,7 +485,7 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
     if track.trim().is_empty() || artist.trim().is_empty(){return (Err(FetchError::IncompleteMetadata),true);}
     let path=cache_path(track,artist,duration_secs);
     // 旧版本可能缓存过罗马音版本：忽略它重新查找原文。
-    if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
+    if let Some(lyrics)=duration_cache(&path,track,artist,duration_secs){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
     if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
     let netease=(skip!=Skip::Netease).then_some("https://music.163.com");
     let qq=(skip!=Skip::QqMusic).then_some("https://c.y.qq.com");
@@ -366,23 +502,75 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
 }
 
 fn cache_path(track:&str,artist:&str,duration:f64)->std::path::PathBuf {
-    let key=format!("{}|{}|{duration:.0}",normalized(track),normalized(artist));
-    let hash=key.bytes().fold(14695981039346656037u64,|h,b|(h^b as u64).wrapping_mul(1099511628211));
-    crate::model::config_dir().join("lyrics").join(format!("{hash:016x}.lrc"))
+    crate::model::config_dir().join("lyrics").join(cache_file(&normalized(track),&normalized(artist),duration))
 }
+
+fn cache_file(track:&str,artist:&str,duration:f64)->String {
+    let key=format!("{track}|{artist}|{duration:.0}");
+    let hash=key.bytes().fold(14695981039346656037u64,|h,b|(h^b as u64).wrapping_mul(1099511628211));
+    format!("{hash:016x}.lrc")
+}
+
+fn duration_cache(path:&std::path::Path,track:&str,artist:&str,duration:f64)->Option<Lyrics> {
+    let read=|p:&std::path::Path|read_cache(p).filter(|lyrics|!romanized(track,lyrics));
+    if let Some(exact)=read(path){return Some(exact);}
+    // 只复用同一来源的同步歌词。失败记录仍按精确时长读取，未知时长不参与匹配。
+    if !(3.0..=86400.0).contains(&duration) || artist.trim().is_empty(){return None;}
+    let (name,singer)=(normalized(track),normalized(artist));
+    let base=duration.round_ties_even();
+    let side=if duration<base {-1.0}else{1.0};
+    for step in [1.0,-1.0,2.0,-2.0,3.0,-3.0] {
+        let seconds=base+side*step;
+        if seconds<=0.0 || (seconds-duration).abs()>3.0 {continue;}
+        let candidate=path.with_file_name(cache_file(&name,&singer,seconds));
+        if let Some(lyrics)=read(&candidate){return Some(lyrics);}
+    }
+    None
+}
+
+fn valid_spans(text: &str, spans: &[TimedSpan]) -> bool {
+    spans.len() <= 512 && spans.iter().all(|s|s.from<s.to && s.to<=text.len() &&
+        text.is_char_boundary(s.from) && text.is_char_boundary(s.to) &&
+        s.start_ms<s.end_ms && s.end_ms<=86_400_000)
+        && spans.windows(2).all(|ss|ss[0].to<=ss[1].from && ss[0].start_ms<=ss[1].start_ms)
+}
+
+const TIMED_CACHE_LIMIT: usize = MAX_TEXT * 6;
 
 fn read_cache(path:&std::path::Path)->Option<Lyrics> {
     use std::io::Read;
     let file=std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len()>MAX_TEXT as u64{rejected_lyrics();return None;}
-    let mut raw=String::new();file.take(MAX_TEXT as u64+1).read_to_string(&mut raw).ok()?;
-    let lyrics=parse_lrc(&raw);
+    if file.metadata().ok()?.len()>TIMED_CACHE_LIMIT as u64{rejected_lyrics();return None;}
+    let mut raw=String::new();
+    file.take(TIMED_CACHE_LIMIT as u64+1).read_to_string(&mut raw).ok()?;
+    if raw.len()>TIMED_CACHE_LIMIT {return None;}
+    let lyrics=if let Some(json)=raw.strip_prefix("DAOZAI_TIMED_LYRICS_1\n") {
+        let lines:Vec<LyricsLine>=serde_json::from_str(json).ok()?;
+        if lines.len()>MAX_LINES || lines.iter().any(|l|!l.t.is_finite() || !(0.0..=86400.0).contains(&l.t)
+            || l.text.len()>MAX_LINE_TEXT || !valid_spans(&l.text,&l.spans)
+            || l.spans.first().is_some_and(|s| s.start_ms as f32 + 1.0 < l.t * 1000.0))
+            || lines.windows(2).any(|ls|ls[0].t>ls[1].t) { return None; }
+        Lyrics{lines,synced:true}
+    } else {parse_lrc(&raw)};
     (lyrics.synced && lyrics.lines.iter().any(|l|!l.text.is_empty())).then_some(lyrics)
 }
 
 fn write_cache(path:&std::path::Path,lyrics:&Lyrics) {
     if let Some(parent)=path.parent(){if std::fs::create_dir_all(parent).is_err(){return;}}
-    let raw=lyrics.lines.iter().map(|line|format!("[{:02}:{:06.3}]{}\n",(line.t/60.0) as u32,line.t%60.0,line.text)).collect::<String>();
+    if lyrics.lines.iter().any(|line|!line.spans.is_empty()) {
+        if let Ok(json)=serde_json::to_string(&lyrics.lines) {
+            let timed=format!("DAOZAI_TIMED_LYRICS_1\n{json}");
+            if timed.len()<=TIMED_CACHE_LIMIT {
+                let _=crate::model::atomic_write(path,timed.as_bytes());
+                return;
+            }
+        }
+    }
+    // 缓存写入校准后的时间，不再携带 offset。先取整毫秒，避免写出非法的 00:60.000。
+    let raw = lyrics.lines.iter().map(|line| {
+        let ms = (f64::from(line.t) * 1000.0).round() as u64;
+        format!("[{:02}:{:02}.{:03}]{}\n", ms / 60_000, ms / 1000 % 60, ms % 1000, line.text)
+    }).collect::<String>();
     let _=crate::model::atomic_write(path,raw.as_bytes());
 }
 
@@ -955,6 +1143,23 @@ mod tests {
     }
 
     #[test]
+    fn measured_lyrics_spans_survive_cache_reload() {
+        let l=parse_krc("[1000,1600]<0,150,0>  \u{4f60}<300,800,0> know  ");
+        assert_eq!(l.lines[0].text,"\u{4f60} know");
+        assert_eq!(l.lines[0].spans,vec![
+            TimedSpan{from:0,to:3,start_ms:1000,end_ms:1150},
+            TimedSpan{from:3,to:8,start_ms:1300,end_ms:2100}
+        ]);
+        assert!(parse_lrc("[00:01.00]plain").lines[0].spans.is_empty());
+        assert!(parse_krc("[1000,1500]<1200,999,0>late").lines[0].spans.is_empty());
+        let p=std::env::temp_dir().join(format!("daozai-timed-cache-{}.lrc",std::process::id()));
+        write_cache(&p,&l);
+        let restored=read_cache(&p).unwrap();
+        let _=std::fs::remove_file(p);
+        assert_eq!(restored.lines[0].spans,l.lines[0].spans);
+    }
+
+    #[test]
     fn soda_krc_preserves_real_timing_and_instrumental_gaps() {
         let l=parse_krc("[25378,4523]<0,202,0>孤<202,201,0>单\n[34938,5563]<0,202,0>身<202,201,0>边");
         assert!(l.synced);
@@ -1073,6 +1278,30 @@ mod tests {
         std::fs::write(&path,"broken cache").unwrap();
         assert!(read_cache(&path).is_none());
         let _=std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn duration_jitter_reuses_only_positive_hits_in_the_same_player_cache() {
+        let root=std::env::temp_dir().join(format!("daozai-duration-{}-{:?}",std::process::id(),std::thread::current().id()));
+        let hit=|dir:&std::path::Path,duration|dir.join(cache_path("Track","Artist",duration).file_name().unwrap());
+        for dir in [root.join("qqmusic"),root.clone()] {
+            let path=hit(&dir,120.0);
+            let lookup=|seconds|duration_cache(&hit(&dir,seconds),"Track","Artist",seconds);
+            assert!(lookup(120.0).is_none());
+            write_negative(&hit(&dir,119.0),None);
+            write_cache(&hit(&dir,123.0),&parse_lrc("[00:01.00]far"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"far");
+            assert!(read_negative(&path).is_none());
+            write_cache(&hit(&dir,122.0),&parse_lrc("[00:01.00]near"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"near");
+            assert!(lookup(117.0).is_none());
+            write_cache(&path,&parse_lrc("[00:01.00]exact"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"exact");
+            assert_eq!(hit(&dir,120.5),path);
+            write_cache(&hit(&dir,1.0),&parse_lrc("[00:01.00]short"));
+            assert!(lookup(0.0).is_none());
+        }
+        let _=std::fs::remove_dir_all(root);
     }
 
     #[test]

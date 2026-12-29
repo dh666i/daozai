@@ -13,6 +13,9 @@ use std::sync::Arc;
 pub const RED: Color32 = Color32::from_rgb(242, 48, 70);
 pub const RED_TOP: Color32 = Color32::from_rgb(253, 104, 92);
 pub const BLUE: Color32 = Color32::from_rgb(62, 172, 248);
+/// “已连接”蓝：蓝牙连接提醒和无电量设备的连接环共用，不在电量的绿黄橙红里。
+pub const LINK: Color32 = Color32::from_rgb(10, 132, 255);
+pub const LINK_SOFT: Color32 = Color32::from_rgb(90, 169, 255);
 pub const BLUE_DEEP: Color32 = Color32::from_rgb(13, 69, 128);
 pub const CYAN: Color32 = Color32::from_rgb(102, 219, 255);
 pub const SOFT_GREEN: Color32 = Color32::from_rgb(118, 196, 151);
@@ -30,6 +33,8 @@ pub const TRACK: Color32 = Color32::from_rgb(36, 36, 39);
 pub const ARROW_BG: Color32 = Color32::from_rgb(48, 48, 51);
 pub const WATER_TRACK: Color32 = Color32::from_rgb(15, 38, 64);
 pub const YELLOW: Color32 = Color32::from_rgb(255, 196, 61);
+/// 无线设备电量 10–19%：介于黄色“一般”和红色“即将耗尽”之间。
+pub const ORANGE: Color32 = Color32::from_rgb(255, 138, 61);
 
 pub fn alpha_blue(a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(BLUE.r(), BLUE.g(), BLUE.b(), (255.0 * a) as u8)
@@ -64,27 +69,6 @@ pub mod size {
     pub const TINY: f32 = 10.0; // 脚注、坐标轴
 }
 
-struct Face {
-    path: PathBuf,
-    index: u32,
-}
-
-fn find(cands: &[(&str, u32)], dirs: &[PathBuf]) -> Option<Face> {
-    for (name, index) in cands {
-        let p = Path::new(name);
-        if p.is_absolute() && p.exists() {
-            return Some(Face { path: p.to_path_buf(), index: *index });
-        }
-        for d in dirs {
-            let q = d.join(name);
-            if q.exists() {
-                return Some(Face { path: q, index: *index });
-            }
-        }
-    }
-    None
-}
-
 fn font_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(d) = std::env::var("DAOZAI_FONT_DIR") {
@@ -111,7 +95,62 @@ fn font_dirs() -> Vec<PathBuf> {
 
 /// 装载三档字重。每档 = 拉丁字体 + 中文回退 + 韩文回退；缺哪个就跳过，最后兜底 egui 内置字体。
 pub fn load_fonts(ctx: &egui::Context) {
+    // 放大时按需生成字形，避免每次切换倍率都预先栅格化整套常用字符。
+    ctx.options_mut(|options| options.preload_font_glyphs = false);
     ctx.set_fonts(shared_fonts().clone());
+}
+
+#[cfg(feature = "sdk-js")]
+pub(crate) fn sync_canvas_fonts(
+    ctx: &egui::Context,
+    active: std::collections::BTreeMap<String, Arc<FontData>>,
+) {
+    let changed = ctx.data_mut(|data| {
+        let previous = data.get_temp_mut_or_default::<std::collections::BTreeMap<String, Arc<FontData>>>(
+            egui::Id::new("canvas-fonts-active"),
+        );
+        if previous.len() == active.len() && active.iter().all(|(name, font)| {
+            previous.get(name).is_some_and(|installed| Arc::ptr_eq(installed, font))
+        }) {
+            return false;
+        }
+        *previous = active.clone();
+        true
+    });
+    if changed {
+        let mut definitions = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+        definitions.font_data.retain(|name, _| !name.starts_with("plugin:"));
+        definitions.families.retain(|family, _| !canvas_font_family(family));
+        let fallback = definitions.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        for (name, font) in active {
+            let mut family = vec![name.clone()];
+            family.extend(fallback.iter().cloned());
+            definitions.families.insert(FontFamily::Name(name.clone().into()), family);
+            definitions.font_data.insert(name, font);
+        }
+        ctx.set_fonts(definitions);
+    }
+}
+
+#[cfg(feature = "sdk-js")]
+pub(crate) fn canvas_font_family(family: &FontFamily) -> bool {
+    matches!(family, FontFamily::Name(name) if name.starts_with("plugin:"))
+}
+
+#[cfg(feature = "sdk-js")]
+pub(crate) fn canvas_font(
+    size: f32,
+    weight: W,
+    name: Option<&str>,
+    installed: &[FontFamily],
+) -> FontId {
+    if let Some(name) = name {
+        let family = FontFamily::Name(format!("plugin:{name}").into());
+        if installed.contains(&family) {
+            return FontId::new(size, family);
+        }
+    }
+    font(size, weight)
 }
 
 /// 测试导出「修复前」对照图：去掉藏文字体后的字体表。
@@ -144,52 +183,68 @@ impl MappedFont {
     }
 }
 
-fn font_bytes(path:&Path)->Option<&'static [u8]>{
+fn font_bytes(path:&Path,index:u32,sample:&str)->Option<&'static [u8]>{
+    use ab_glyph::{Font, FontRef};
+    let usable = |bytes: &[u8]| FontRef::try_from_slice_and_index(bytes, index)
+        .is_ok_and(|font| sample.chars().all(|ch| font.glyph_id(ch).0 != 0));
     #[cfg(windows)]
     if let Ok(mapped)=MappedFont::open(path){
+        if !usable(&mapped.bytes) { return None; }
         // 所有字体由进程级 OnceLock 持有，映射和只读句柄与排版器同寿命。
         let mapped=Box::leak(Box::new(mapped));return Some(&mapped.bytes);
     }
-    Some(Box::leak(std::fs::read(path).ok()?.into_boxed_slice()))
+    let bytes = std::fs::read(path).ok()?;
+    if !usable(&bytes) { return None; }
+    Some(Box::leak(bytes.into_boxed_slice()))
 }
 
 /// 微软喜马拉雅体的字形比同字号的中文小一圈，放大后藏文与中文、英文大致等高。
 const TIBETAN_SCALE: f32 = 1.35;
 
 fn build_fonts()->FontDefinitions {
-    let dirs = font_dirs();
-    let latin = [
-        find(&[("segoeui.ttf", 0), ("selawk.ttf", 0)], &dirs),
-        find(&[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0)], &dirs),
-        find(&[("segoeuib.ttf", 0), ("selawkb.ttf", 0)], &dirs),
-    ];
-    let cjk = [
-        find(&[("msyh.ttc", 1), ("NotoSansSC-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 2)], &dirs),
-        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Medium.otf", 0), ("NotoSansCJK-Medium.ttc", 2)], &dirs),
-        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 2)], &dirs),
-    ];
+    build_fonts_in(&font_dirs())
+}
 
-    let korean = [
-        find(&[("malgun.ttf", 0), ("NotoSansKR-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 1)], &dirs),
-        find(&[("malgunbd.ttf", 0), ("malgun.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 1)], &dirs),
+fn build_fonts_in(dirs: &[PathBuf]) -> FontDefinitions {
+    let latin: [&[(&str, u32)]; 3] = [
+        &[("segoeui.ttf", 0), ("selawk.ttf", 0)],
+        &[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0)],
+        &[("segoeuib.ttf", 0), ("selawkb.ttf", 0)],
+    ];
+    let cjk: [&[(&str, u32)]; 3] = [
+        &[("msyh.ttc", 1), ("msyh.ttc", 0), ("NotoSansSC-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 2),
+          ("NotoSansSC-VF.ttf", 0), ("Deng.ttf", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)],
+        &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0), ("NotoSansSC-Medium.otf", 0), ("NotoSansCJK-Medium.ttc", 2)],
+        &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0), ("NotoSansSC-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 2)],
+    ];
+    let korean: [&[(&str, u32)]; 2] = [
+        &[("malgun.ttf", 0), ("NotoSansKR-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 1)],
+        &[("malgunbd.ttf", 0), ("malgun.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 1)],
     ];
 
     // 藏文：前面几种字体都没有藏文字形（#200）。微软喜马拉雅体的下加字、元音符号本身不占宽度、叠在前一个字上，
     // 不做复杂排版也能拼出常见的叠字；它的字形偏小，放大到与中文大致等高。只有一档字重，三档共用。
-    let tibetan = find(&[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)], &dirs);
+    let tibetan = &[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)];
 
     let mut fonts = FontDefinitions::default();
     let mut cache: Vec<(PathBuf, u32, String)> = Vec::new();
-    let mut add = |fonts: &mut FontDefinitions, face: &Option<Face>, key: String| -> Option<String> {
-        let face = face.as_ref()?;
-        if let Some((_, _, k)) = cache.iter().find(|(p, i, _)| *p == face.path && *i == face.index) {
-            return Some(k.clone());
+    let mut add = |fonts: &mut FontDefinitions, candidates: &[(&str, u32)], key: String, sample: &str| {
+        for &(name, index) in candidates {
+            for dir in dirs {
+                let path = dir.join(name);
+                if let Some((_, _, k)) = cache.iter().find(|(p, i, _)| *p == path && *i == index) {
+                    return Some(k.clone());
+                }
+                if !path.is_file() { continue; }
+                let Some(bytes) = font_bytes(&path, index, sample) else { continue };
+                let mut data = FontData::from_static(bytes);
+                data.index = index;
+                fonts.font_data.insert(key.clone(), Arc::new(data));
+                cache.push((path, index, key.clone()));
+                return Some(key);
+            }
         }
-        let mut d = FontData::from_static(font_bytes(&face.path)?);
-        d.index = face.index;
-        fonts.font_data.insert(key.clone(), Arc::new(d));
-        cache.push((face.path.clone(), face.index, key.clone()));
-        Some(key)
+        None
     };
 
     let builtin = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -200,16 +255,18 @@ fn build_fonts()->FontDefinitions {
     ];
     for (i, fam) in families.iter().enumerate() {
         let mut list = Vec::new();
-        if let Some(k) = add(&mut fonts, &latin[i], format!("latin{i}")) {
+        if let Some(k) = add(&mut fonts, latin[i], format!("latin{i}"), "A") {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &cjk[i], format!("cjk{i}")) {
+        // 字体替换后文件名可能没变，需核对实际字形。缺少粗体时复用已验证的常规字重。
+        if let Some(k) = add(&mut fonts, cjk[i], format!("cjk{i}"), "岛仔设置")
+            .or_else(|| fonts.font_data.contains_key("cjk0").then(|| "cjk0".to_owned())) {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &korean[usize::from(i > 0)], format!("korean{i}")) {
+        if let Some(k) = add(&mut fonts, korean[usize::from(i > 0)], format!("korean{i}"), "한") {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &tibetan, "tibetan".into()) {
+        if let Some(k) = add(&mut fonts, tibetan, "tibetan".into(), "ཀ") {
             if let Some(data) = fonts.font_data.get_mut(&k) {
                 if data.tweak.scale == 1.0 { Arc::make_mut(data).tweak.scale = TIBETAN_SCALE; }
             }
@@ -232,6 +289,30 @@ pub fn app_icon()->std::sync::Arc<eframe::egui::IconData>{
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn chinese_fallback_skips_invalid_fonts_and_covers_all_weights() {
+        let dir = std::env::temp_dir().join(format!("daozai-cjk-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let system = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        std::fs::write(dir.join("msyhbd.ttc"), b"invalid").unwrap();
+        std::fs::copy(system.join("segoeui.ttf"), dir.join("NotoSansSC-Regular.otf")).unwrap();
+        std::fs::copy(system.join("simsun.ttc"), dir.join("simsun.ttc")).unwrap();
+        let fonts = super::build_fonts_in(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        let ctx = eframe::egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(Default::default(), |ctx| {
+            for weight in [super::W::Regular, super::W::Semibold, super::W::Bold] {
+                let font = super::font(14.0, weight);
+                for ch in "岛仔设置".chars() {
+                    assert!(ctx.fonts(|fonts| fonts.has_glyph(&font, ch)), "{font:?} 缺少 {ch}");
+                }
+            }
+        });
+    }
+
     #[cfg(windows)]
     #[test]
     fn korean_titles_and_lyrics_have_glyphs_in_all_weights(){

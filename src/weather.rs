@@ -1,4 +1,4 @@
-//! 天气：按城市（留空时按网络出口定位）读取 Open-Meteo 的实况与七日预报。
+//! 天气：按城市（留空时按网络出口定位）读取 Open-Meteo 的实况、逐小时与七日预报。
 //! 只保留最近一次结果用于离线展示，不读取、也不上传任何账号信息。
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +16,20 @@ pub const MAX_CITIES: usize = 5;
 /// 多城市缓存的条数上限：自动定位 + 已保存城市，再留一条余量给刚删除的城市。
 const CACHE_LIMIT: usize = MAX_CITIES + 2;
 pub const FORECAST_DAYS: usize = 7;
+pub const FORECAST_HOURS: usize = 12;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Hour {
+    /// 该小时的起始 Unix 时间及城市当地钟点。
+    pub at: i64,
+    pub hour: u32,
+    pub temp: Option<f32>,
+    pub code: Option<u8>,
+    pub day: bool,
+    pub rain: Option<u32>,
+    pub wind_dir: Option<u32>,
+    pub wind_scale: Option<u32>,
+}
 
 /// 天气现象；决定画太阳、云、雨还是雪。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,34 +52,34 @@ pub fn kind(code: u8, day: bool) -> Kind {
     }
 }
 
-/// WMO 天气代码 → 中文描述。
+/// WMO 天气代码 → 界面天气描述。
 pub fn describe(code: u8) -> &'static str {
     match code {
-        0 => "晴",
-        1 => "晴间多云",
-        2 => "多云",
-        3 => "阴",
-        45 | 48 => "雾",
-        51 => "毛毛雨",
-        53 => "毛毛雨",
-        55 => "强毛毛雨",
-        56 | 57 | 66 | 67 => "冻雨",
-        61 => "小雨",
-        63 => "中雨",
-        65 => "大雨",
-        71 => "小雪",
-        73 => "中雪",
-        75 => "大雪",
-        77 => "米雪",
-        80 => "阵雨",
-        81 => "强阵雨",
-        82 => "暴雨",
-        85 => "阵雪",
-        86 => "强阵雪",
-        95 => "雷阵雨",
-        97 => "强雷阵雨",
-        96 | 99 => "雷暴伴冰雹",
-        _ => "多云",
+        0 => crate::tr!("晴", "Clear"),
+        1 => crate::tr!("晴间多云", "Mostly clear"),
+        2 => crate::tr!("多云", "Partly cloudy"),
+        3 => crate::tr!("阴", "Overcast"),
+        45 | 48 => crate::tr!("雾", "Fog"),
+        51 => crate::tr!("毛毛雨", "Drizzle"),
+        53 => crate::tr!("毛毛雨", "Drizzle"),
+        55 => crate::tr!("强毛毛雨", "Heavy drizzle"),
+        56 | 57 | 66 | 67 => crate::tr!("冻雨", "Freezing rain"),
+        61 => crate::tr!("小雨", "Light rain"),
+        63 => crate::tr!("中雨", "Moderate rain"),
+        65 => crate::tr!("大雨", "Heavy rain"),
+        71 => crate::tr!("小雪", "Light snow"),
+        73 => crate::tr!("中雪", "Moderate snow"),
+        75 => crate::tr!("大雪", "Heavy snow"),
+        77 => crate::tr!("米雪", "Snow grains"),
+        80 => crate::tr!("阵雨", "Showers"),
+        81 => crate::tr!("强阵雨", "Heavy showers"),
+        82 => crate::tr!("暴雨", "Downpour"),
+        85 => crate::tr!("阵雪", "Snow showers"),
+        86 => crate::tr!("强阵雪", "Heavy snow showers"),
+        95 => crate::tr!("雷阵雨", "Thunderstorms"),
+        97 => crate::tr!("强雷阵雨", "Severe thunderstorms"),
+        96 | 99 => crate::tr!("雷暴伴冰雹", "Thunderstorms with hail"),
+        _ => crate::tr!("多云", "Partly cloudy"),
     }
 }
 
@@ -78,6 +92,22 @@ pub struct Day {
     pub low: f32,
     pub code: u8,
     pub rain: u32,
+}
+
+impl Day {
+    pub fn display_label(&self) -> &str {
+        match self.label.as_str() {
+            "今天" => crate::tr!("今天", "Today"),
+            "周一" => crate::tr!("周一", "Mon"),
+            "周二" => crate::tr!("周二", "Tue"),
+            "周三" => crate::tr!("周三", "Wed"),
+            "周四" => crate::tr!("周四", "Thu"),
+            "周五" => crate::tr!("周五", "Fri"),
+            "周六" => crate::tr!("周六", "Sat"),
+            "周日" => crate::tr!("周日", "Sun"),
+            label => label,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,17 +135,17 @@ impl SunTimes {
     }
 }
 
-fn parse_sun_times(value:&Value)->Option<SunTimes> {
+fn parse_sun_times(value:&Value,index:usize)->Option<SunTimes> {
     use chrono::TimeZone;
     let timezone=value["timezone"].as_str()?;
     let zone=timezone.parse::<chrono_tz::Tz>().ok()?;
     let daily=&value["daily"];
-    let date=chrono::NaiveDate::parse_from_str(daily["time"][0].as_str()?,"%Y-%m-%d").ok()?;
+    let date=chrono::NaiveDate::parse_from_str(daily["time"][index].as_str()?,"%Y-%m-%d").ok()?;
     let at=|time|zone.from_local_datetime(&time).earliest().map(|time|time.timestamp());
     let day_start=at(date.and_hms_opt(0,0,0)?)?;
     let day_end=at(date.succ_opt()?.and_hms_opt(0,0,0)?)?;
-    let sunrise=at(chrono::NaiveDateTime::parse_from_str(daily["sunrise"][0].as_str()?,"%Y-%m-%dT%H:%M").ok()?)?;
-    let sunset=at(chrono::NaiveDateTime::parse_from_str(daily["sunset"][0].as_str()?,"%Y-%m-%dT%H:%M").ok()?)?;
+    let sunrise=at(chrono::NaiveDateTime::parse_from_str(daily["sunrise"][index].as_str()?,"%Y-%m-%dT%H:%M").ok()?)?;
+    let sunset=at(chrono::NaiveDateTime::parse_from_str(daily["sunset"][index].as_str()?,"%Y-%m-%dT%H:%M").ok()?)?;
     (day_start<=sunrise && sunrise<sunset && sunset<=day_end).then(||SunTimes{day_start,day_end,sunrise,sunset,timezone:timezone.into()})
 }
 
@@ -146,13 +176,29 @@ pub struct Snapshot {
     pub sunset: Option<String>,
     #[serde(default)]
     pub sun_times: Option<SunTimes>,
+    #[serde(default)]
+    pub next_sun_times: Option<SunTimes>,
     pub days: Vec<Day>,
+    #[serde(default)]
+    pub hourly: Vec<Hour>,
     /// 取得这份数据的 Unix 时间（秒）。
     pub at: i64,
 }
 
 impl Snapshot {
-    pub fn description(&self)->&str {self.condition.as_deref().unwrap_or_else(||describe(self.code))}
+    pub fn forecast_hours(&self, now: i64) -> &[Hour] {
+        let start=self.hourly.partition_point(|h| h.at<=now-3600);
+        let remaining=&self.hourly[start..];
+        let Some(first)=remaining.first() else {return remaining;};
+        let end=(first.at+3600*(FORECAST_HOURS as i64-1)).min(now+3600*FORECAST_HOURS as i64);
+        let count=remaining.partition_point(|h| h.at<=end);
+        &remaining[..count.min(FORECAST_HOURS)]
+    }
+
+    pub fn description(&self)->&str {
+        if crate::locale::is_english() { describe(self.code) }
+        else { self.condition.as_deref().unwrap_or_else(||describe(self.code)) }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,8 +227,8 @@ fn get_with_proxy(agent: &ureq::Agent, url: &url::Url, service: &str, proxy: Opt
     match request(agent,url,service,"direct") {
         Ok(value)=>Ok(value),
         Err((error,retryable))=>{
-            if retryable {if let Some(proxy)=proxy {
-                return request(&http_agent_for(Some(proxy)),url,service,"proxy")
+            if retryable {if let Some(client)=proxy_agent(proxy) {
+                return request(&client,url,service,"proxy")
                     .map_err(|(last,_)|format!("{service}：直连{error}；代理{last}"));
             }}
             Err(format!("{service}：{error}"))
@@ -223,13 +269,18 @@ fn network_proxy() -> Option<String> {
         .find_map(|key|std::env::var(key).ok().filter(|value|!value.is_empty())).or_else(crate::quota::system_proxy)
 }
 
-fn http_agent_for(proxy: Option<&str>) -> ureq::Agent {
+fn http_agent_for(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let mut builder=ureq::AgentBuilder::new().try_proxy_from_env(false).timeout_connect(Duration::from_secs(4)).timeout(Duration::from_secs(12));
-    if let Some(proxy)=proxy.and_then(|value|ureq::Proxy::new(value).ok()){builder=builder.proxy(proxy);}
+    if let Some(proxy)=proxy {builder=builder.proxy(proxy);}
     builder.build()
 }
 
 fn http_agent() -> ureq::Agent {http_agent_for(None)}
+
+fn proxy_agent(proxy: Option<&str>) -> Option<ureq::Agent> {
+    // 代理配置无效时不能再用直连重复请求。
+    Some(http_agent_for(Some(ureq::Proxy::new(proxy?).ok()?)))
+}
 
 /// 按网络出口定位；国内常见出口能拿到中文城市名。
 pub fn locate(agent: &ureq::Agent) -> Result<Position, String> {
@@ -241,9 +292,13 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
     let mut last_error="自动定位暂不可用，请手动选择城市".to_string();
     // 先尝试两个直连服务，再回退到已配置的代理，避免主服务故障时过早采用代理出口的位置。
     for through_proxy in [false,true] {
-        if through_proxy && (proxy.is_none() || !retry.iter().any(|retry|*retry)) {break;}
         let configured;
-        let client=if through_proxy {configured=http_agent_for(proxy);&configured}else{agent};
+        let client=if through_proxy {
+            if !retry.iter().any(|retry|*retry) {break;}
+            let Some(client)=proxy_agent(proxy) else {break;};
+            configured=client;
+            &configured
+        }else{agent};
         for (index,&(address,backup)) in sources.iter().enumerate() {
             if !retry[index] {continue;}
             let url=url::Url::parse(address).map_err(|_|"定位服务地址无效")?;
@@ -264,10 +319,11 @@ fn parse_location(value: &Value, backup: bool) -> Result<Position,String> {
     let lat = value["latitude"].as_f64().ok_or("定位结果缺少坐标")?;
     let lon = value["longitude"].as_f64().ok_or("定位结果缺少坐标")?;
     let fields=if backup {["cityName","regionName","countryName"]}else{["city","region","country"]};
-    let label = fields.iter().find_map(|key|value[*key].as_str().filter(|s| !s.trim().is_empty()));
+    let name=|key:&str|value[key].as_str().map(str::trim).filter(|s|!s.is_empty() && *s!="-");
+    let label = fields.iter().find_map(|key|name(key));
     if backup && label.is_none() {return Err("定位结果缺少地区".into());}
-    let label=label.unwrap_or("当地").trim().to_string();
-    let region=value[fields[1]].as_str().unwrap_or_default().to_string();
+    let label=label.unwrap_or("当地").to_string();
+    let region=name(fields[1]).unwrap_or_default().to_string();
     let position=Position { lat, lon, label, region };
     if !position.valid() {return Err("定位结果坐标无效".into());}
     Ok(position)
@@ -407,6 +463,8 @@ fn fetch_forecast(agent: &ureq::Agent, position: Position) -> Result<Snapshot, S
         query.append_pair("longitude", &format!("{:.4}", position.lon));
         query.append_pair("current", "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m");
         query.append_pair("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset");
+        query.append_pair("hourly", "temperature_2m,weather_code,is_day,precipitation_probability,wind_speed_10m,wind_direction_10m");
+        query.append_pair("forecast_hours", "24");
         query.append_pair("timezone", "auto");
         query.append_pair("forecast_days", &FORECAST_DAYS.to_string());
     }
@@ -424,6 +482,28 @@ fn day_label(index: usize, date: &str) -> String {
             .map(|d| format!("周{}", ["一", "二", "三", "四", "五", "六", "日"][d.weekday().num_days_from_monday() as usize]))
             .unwrap_or_else(|_| date.get(5..).unwrap_or("").to_string()),
     }
+}
+
+fn parse_hourly(value: &Value) -> Vec<Hour> {
+    use chrono::Timelike;
+    let hourly=&value["hourly"];
+    let Some(times)=hourly["time"].as_array() else {return Vec::new()};
+    let Some(zone)=value["timezone"].as_str().and_then(|z|z.parse::<chrono_tz::Tz>().ok()) else {return Vec::new()};
+    let Some(offset)=value["utc_offset_seconds"].as_i64() else {return Vec::new()};
+    times.iter().enumerate().filter_map(|(i,time)|{
+        // Open-Meteo 在整个 ISO 时间序列使用响应内的固定偏移；换回 Unix 时间后再按城市时区显示。
+        let local=chrono::NaiveDateTime::parse_from_str(time.as_str()?,"%Y-%m-%dT%H:%M").ok()?;
+        let at=local.and_utc().timestamp().checked_sub(offset)?;
+        let hour=chrono::DateTime::from_timestamp(at,0)?.with_timezone(&zone).hour();
+        let wind=hourly["wind_speed_10m"][i].as_f64().filter(|n|*n>=0.0);
+        // 蒲福风级的各级下限，单位 m/s；Open-Meteo 默认风速为 km/h。
+        let wind_scale=wind.map(|kmh|[0.3,1.6,3.4,5.5,8.0,10.8,13.9,17.2,20.8,24.5,28.5,32.7].partition_point(|s| *s<=kmh/3.6) as u32);
+        Some(Hour{at,hour,temp:hourly["temperature_2m"][i].as_f64().map(|n|n as f32),
+            code:hourly["weather_code"][i].as_u64().and_then(|n|u8::try_from(n).ok()),
+            day:hourly["is_day"][i].as_u64().map_or((6..18).contains(&hour),|n|n!=0),
+            rain:hourly["precipitation_probability"][i].as_u64().filter(|n|*n<=100).map(|n|n as u32),
+            wind_dir:hourly["wind_direction_10m"][i].as_u64().filter(|n|*n<=360).map(|n|(n%360) as u32),wind_scale})
+    }).collect()
 }
 
 pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
@@ -467,7 +547,9 @@ pub fn parse(place: &str, value: &Value) -> Result<Snapshot, String> {
         low: days.first().map(|d| d.low),
         sunrise: hhmm(daily["sunrise"].as_array()),
         sunset: hhmm(daily["sunset"].as_array()),
-        sun_times: parse_sun_times(value),
+        sun_times: parse_sun_times(value,0),
+        next_sun_times: parse_sun_times(value,1),
+        hourly: parse_hourly(value),
         days,
         at: chrono::Utc::now().timestamp(),
     })
@@ -536,6 +618,7 @@ pub struct State {
     pub cities: CitySearch,
     pub active_position: Option<Position>,
     pub solar_open: bool,
+    pub hourly_open: bool,
     /// 最近一次切换视图的时间（秒），驱动太阳滑入与月亮升起。
     pub solar_at: f64,
     /// 点击涟漪：页面局部坐标与触发时间。
@@ -590,7 +673,7 @@ impl State {
         // 设置页的搜索框是「添加城市」用的草稿，切换城市不改动它。
         self.manual_city=position.is_some();self.active_position=position.clone();
         self.snapshot=self.cached_for(&city,position.as_ref()).cloned();
-        if self.snapshot.as_ref().is_some_and(|s|(0..INTERVAL).contains(&(now-s.at))) {
+        if !self.stale(now) {
             self.last_city=Some(city);self.last_position=position;
         } else if self.last_city.as_deref()==Some(city.as_str()) && self.last_position==position {
             // 切回刚才请求过的城市：清掉记录，让城市变化重新触发刷新。
@@ -652,7 +735,7 @@ impl State {
     fn cached_location(&mut self, city: &str, now: i64, proxy: Option<&str>, manual: bool) -> Option<Position> {
         if self.location_proxy.as_deref()!=proxy || manual && city.is_empty() {self.forget_location();}
         self.location_proxy=proxy.map(str::to_owned);
-        self.located.as_ref().filter(|(p,at)|city.is_empty() && p.valid() && (0..LOCATE_TTL).contains(&(now-at))).map(|(p,_)|p.clone())
+        self.located.as_ref().filter(|(p,at)|city.is_empty() && p.valid() && (0..LOCATE_TTL).contains(&now.saturating_sub(*at))).map(|(p,_)|p.clone())
     }
 
     pub fn refresh(&mut self, city: &str, t: f64) -> bool {
@@ -731,7 +814,9 @@ impl State {
     }
 
     /// 数据是否该刷新了（首次打开也算）。
-    pub fn stale(&self, now: i64) -> bool { self.snapshot.as_ref().map_or(true, |s| now - s.at >= INTERVAL) }
+    pub fn stale(&self, now: i64) -> bool {
+        self.snapshot.as_ref().is_none_or(|s| !(0..INTERVAL).contains(&now.saturating_sub(s.at)))
+    }
 }
 
 fn cache_matches(snapshot: &Snapshot, city: &str, position: Option<&Position>) -> bool {
@@ -842,6 +927,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_proxy_does_not_retry_the_direct_weather_route(){
+        let invalid=Some("invalid://127.0.0.1:1");
+        let (url,attempted)=local_weather_server(503,"{}");
+        let error=get_with_proxy(&http_agent(),&url,"天气预报",invalid).unwrap_err();
+        assert!(attempted());
+        assert_eq!(error,"天气预报：服务返回 503");
+        let (url,attempted)=local_weather_server(503,"{}");
+        let error=locate_with_sources(&http_agent(),&[(url.as_str(),false)],invalid).unwrap_err();
+        assert!(attempted());
+        assert_eq!(error,"自动定位：服务返回 503");
+    }
+
+    #[test]
     fn direct_weather_location_keeps_proxy_fallback_after_both_direct_services_fail(){
         let (primary,first)=local_weather_server(503,"{}");
         let (backup,second)=local_weather_server(503,"{}");
@@ -918,7 +1016,7 @@ mod tests {
             panic!("天气请求未到达指定代理");
         });
         let url=url::Url::parse("http://127.0.0.1:1/weather").unwrap();
-        let result=get(&http_agent_for(Some(&proxy)),&url,"天气预报");
+        let result=get(&proxy_agent(Some(&proxy)).unwrap(),&url,"天气预报");
         let request=worker.join().unwrap();
         assert!(request.starts_with("GET http://127.0.0.1:1/weather "));
         assert_eq!(result.unwrap()["ok"],true);
@@ -1156,10 +1254,46 @@ mod tests {
         assert_eq!(snapshot.days[6].high,22.0);
         let mut cached=serde_json::to_value(parse("杭州",&sample()).unwrap()).unwrap();
         cached.as_object_mut().unwrap().remove("sun_times");
+        cached.as_object_mut().unwrap().remove("next_sun_times");
+        cached.as_object_mut().unwrap().remove("hourly");
         let older:Snapshot=serde_json::from_value(cached).unwrap();
         assert_eq!(older.days.len(),4);
         assert_eq!(older.sunrise.as_deref(),Some("06:52"));
         assert!(older.sun_times.is_none());
+        assert!(older.hourly.is_empty() && older.next_sun_times.is_none());
+    }
+
+    #[test]
+    fn hourly_preserves_missing_fields_and_rolls_the_window_across_midnight(){
+        let start=chrono::NaiveDate::from_ymd_opt(2026,11,9).unwrap().and_hms_opt(23,0,0).unwrap();
+        let times:Vec<_>=(0..24).map(|n|(start+chrono::Duration::hours(n)).format("%Y-%m-%dT%H:%M").to_string()).collect();
+        let mut payload=sample();
+        payload["timezone"]=json!("Asia/Shanghai");payload["utc_offset_seconds"]=json!(28800);
+        payload["hourly"]=json!({"time":times,"temperature_2m":[-1,0],"weather_code":[61,0],"is_day":[0,0],
+            "precipitation_probability":[0,null],"wind_speed_10m":[13,0],"wind_direction_10m":[360,225]});
+        let s=parse("杭州",&payload).unwrap();
+        let now=start.and_utc().timestamp()-28800+1800;
+        let first=s.forecast_hours(now);
+        assert_eq!(first.len(),12);
+        assert_eq!((first[0].hour,first[0].temp,first[0].code,first[0].rain),(23,Some(-1.0),Some(61),Some(0)));
+        assert_eq!((first[0].wind_dir,first[0].wind_scale),(Some(0),Some(3)));
+        assert_eq!((first[1].hour,first[1].rain,first[1].day),(0,None,false));
+        assert_eq!((first[2].temp,first[2].code,first[2].wind_scale),(None,None,None));
+        assert_eq!(s.forecast_hours(now+3600)[0].hour,0);
+        assert!(s.forecast_hours(now+86400).is_empty());
+        assert_eq!(s.next_sun_times.as_ref().map(|sun|sun.clock(sun.sunrise)),Some("06:53".into()));
+        let mut later=s.clone();later.hourly.drain(..20);
+        assert!(later.forecast_hours(now).is_empty(),"远于十二小时的资料不进入当前窗口");
+        let mut gap=s;gap.hourly.remove(4);
+        assert_eq!(gap.forecast_hours(now).len(),11,"缺少整点时应保留对应的空列");
+    }
+
+    #[test]
+    fn hourly_fixed_provider_offset_handles_fall_back_without_losing_either_hour(){
+        let hours=parse_hourly(&json!({"timezone":"America/New_York","utc_offset_seconds":-14400,
+            "hourly":{"time":["2026-11-01T01:00","2026-11-01T02:00","2026-11-01T03:00"]}}));
+        assert_eq!(hours.iter().map(|h|h.hour).collect::<Vec<_>>(),vec![1,1,2]);
+        assert_eq!(hours[1].at-hours[0].at,3600);
     }
 
     #[test]
@@ -1226,6 +1360,19 @@ mod tests {
         state.snapshot = Some(Snapshot { at: 1_000, ..Default::default() });
         assert!(!state.stale(1_000 + INTERVAL - 1));
         assert!(state.stale(1_000 + INTERVAL));
+        assert!(state.stale(999), "校正系统时间后不能长期沿用未来的天气");
+        state.snapshot.as_mut().unwrap().at=i64::MIN;
+        assert!(state.stale(1_000));
+    }
+
+    #[test]
+    fn location_ignores_placeholder_names_and_invalid_country_fallback(){
+        let v=json!({"success":true,"latitude":30.27,"longitude":120.15,
+            "city":" - ","region":" - ","country":" 中国 ","cityName":"-","regionName":" 浙江 "});
+        let primary=parse_location(&v,false).unwrap();
+        assert_eq!((primary.label.as_str(),primary.region.as_str()),("中国",""));
+        assert_eq!(parse_location(&v,true).unwrap().label,"浙江");
+        assert!(parse_location(&json!({"latitude":0,"longitude":0,"cityName":"-","countryName":" - "}),true).is_err());
     }
 
     #[test]

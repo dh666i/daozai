@@ -1,3 +1,4 @@
+daozai-codex-adapter.exe
 LICENSE
 THIRD_PARTY_NOTICES.txt
 recorder/DaozaiRecorder.exe

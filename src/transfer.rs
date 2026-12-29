@@ -405,7 +405,7 @@ pub(crate) fn single_radio() -> Option<(String, bool)> {
                 break;
             }
             if let Some(id) =
-                crate::bt::instance_id(set, &data).filter(|id| radio_name(id).is_some())
+                instance_id(set, &data).filter(|id| radio_name(id).is_some())
             {
                 if radio.is_some() {
                     radio = None;
@@ -787,4 +787,18 @@ mod tests {
         drop(s);
         assert!(agent.get(&(old + "file/0")).call().is_err());
     }
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn instance_id(
+    set: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    data: &windows::Win32::Devices::DeviceAndDriverInstallation::SP_DEVINFO_DATA,
+) -> Option<String> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::SetupDiGetDeviceInstanceIdW;
+    let mut buf = [0u16; 512];
+    let mut need = 0u32;
+    SetupDiGetDeviceInstanceIdW(set, data, Some(&mut buf), Some(&mut need)).ok()?;
+    Some(String::from_utf16_lossy(
+        &buf[..(need as usize).saturating_sub(1)],
+    ))
 }

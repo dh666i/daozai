@@ -28,7 +28,7 @@ try {
     [IO.Directory]::CreateDirectory($recorderDir) | Out-Null
     $customFile = Join-Path $recorderDir 'user-note.txt'
     [IO.File]::WriteAllText($customFile, 'custom')
-    foreach ($case in @('success','inherited-shell','bad-hash','wrong-version','traversal','missing-component','locked-component')) {
+    foreach ($case in @('success','no-restart','inherited-shell','bad-hash','wrong-version','traversal','missing-component','locked-component')) {
         Remove-Item -LiteralPath (Join-Path $targetDir 'started.txt') -ErrorAction SilentlyContinue
         Set-Content -LiteralPath $target -Value 'previous-program'
         $before = (Get-FileHash -LiteralPath $target).Hash
@@ -74,15 +74,23 @@ try {
             $code = $process.ExitCode
             $process.Dispose()
         } else {
-            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer -WorkPath $work -TargetExe $target -ParentProcessId 0
+            $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $installer,
+                '-WorkPath', $work, '-TargetExe', $target, '-ParentProcessId', '0')
+            if ($case -eq 'no-restart') { $options += '-NoRestart' }
+            & $shell @options
             $code = $LASTEXITCODE
         }
         } finally { if ($lock) { $lock.Dispose() } }
-        if ($case -in @('success','inherited-shell')) {
+        if ($case -in @('success','no-restart','inherited-shell')) {
             if ($code -ne 0) { throw "更新安装失败：$case" }
             if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $fixture).Hash) { throw '未替换为新版程序' }
+            if ($case -eq 'no-restart') {
+                Start-Sleep -Milliseconds 350
+                if (Test-Path -LiteralPath (Join-Path $targetDir 'started.txt')) {throw '退出安装时不应重启'}
+            } else {
             for ($attempt=0; $attempt -lt 50 -and -not (Test-Path -LiteralPath (Join-Path $targetDir 'started.txt')); $attempt++) { Start-Sleep -Milliseconds 100 }
             if (-not (Test-Path -LiteralPath (Join-Path $targetDir 'started.txt'))) { throw '更新后没有重启' }
+            }
         } else {
             if ($code -eq 0 -or -not (Test-Path -LiteralPath (Join-Path $work 'error.txt'))) { throw "未拒绝无效更新：$case" }
             if ((Get-FileHash -LiteralPath $target).Hash -ne $before) { throw '无效更新修改了原程序' }

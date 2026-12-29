@@ -1,28 +1,96 @@
-param([Parameter(Mandatory=$true)][string]$WorkPath, [Parameter(Mandatory=$true)][string]$TargetExe, [int]$ParentProcessId)
+param([Parameter(Mandatory=$true)][string]$WorkPath, [Parameter(Mandatory=$true)][string]$TargetExe, [int]$ParentProcessId, [switch]$NoRestart)
 $ErrorActionPreference = 'Stop'
 # 更新只使用当前 PowerShell 自带模块，避免继承其他终端版本的模块路径。
 $env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
-$cacheRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Daozai\Updates')).TrimEnd('\')
+$workChecked = $false
 $workRoot = [IO.Path]::GetFullPath($WorkPath).TrimEnd('\')
 $target = [IO.Path]::GetFullPath($TargetExe)
 $targetDir = Split-Path $target -Parent
-$stage = Join-Path $targetDir ('daozai-update-' + [Guid]::NewGuid().ToString('N'))
+$stage = $null
 $changes = New-Object System.Collections.ArrayList
 $stagedFiles = @()
 $keepBackup = $false
 $exited = $false
-function Assert-PlainPath([string]$PathToCheck) {
-    $ancestor = [IO.Path]::GetFullPath($PathToCheck)
-    while ($ancestor) {
-        if ((Test-Path -LiteralPath $ancestor) -and ((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw '更新目录不能包含目录链接。' }
-        $ancestor = Split-Path $ancestor -Parent
+function Invoke-WithFileRetry([scriptblock]$Operation) {
+    for ($attempt = 0; ; $attempt++) {
+        try { return (& $Operation) } catch {
+            $code = $_.Exception.GetBaseException().HResult -band 0xffff
+            # 文件扫描和退出中的进程可能暂时阻止读取或替换。
+            if ($code -notin @(5,32,33,1175,1224) -or $attempt -ge 24) { throw }
+            Start-Sleep -Milliseconds 250
+        }
     }
 }
+function Test-LinkedPath([string]$PathToCheck) {
+    $ancestor = [IO.Path]::GetFullPath($PathToCheck)
+    while ($ancestor) {
+        if ((Test-Path -LiteralPath $ancestor) -and ((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+        $ancestor = Split-Path $ancestor -Parent
+    }
+    return $false
+}
+function Assert-PlainPath([string]$PathToCheck) {
+    if (Test-LinkedPath $PathToCheck) { throw '更新目录不能包含目录链接。' }
+}
+function Resolve-UpdateRoot([string]$Directory) {
+    $path = [IO.Path]::GetFullPath($Directory)
+    if ($path.Length -gt [IO.Path]::GetPathRoot($path).Length) { $path = $path.TrimEnd('\') }
+    if (-not (Test-LinkedPath $path)) { return $path }
+    # Windows PowerShell 5.1 的 Resolve-Path 不会展开父目录联接，按目录句柄取得最终路径。
+    if (-not ('DaozaiUpdatePath' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class DaozaiUpdatePath {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder name, uint size, uint flags);
+    public static string Directory(string path) {
+        using (var file = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (file.IsInvalid) throw new Win32Exception();
+            var name = new StringBuilder(32768);
+            uint size = GetFinalPathNameByHandle(file, name, (uint)name.Capacity, 0);
+            if (size == 0) throw new Win32Exception();
+            if (size >= name.Capacity) throw new System.IO.PathTooLongException();
+            string result = name.ToString();
+            if (result.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return @"\\" + result.Substring(8);
+            if (result.StartsWith(@"\\?\", StringComparison.Ordinal) && result.Length > 5 && result[5] == ':') return result.Substring(4);
+            return result;
+        }
+    }
+}
+'@
+    }
+    return [DaozaiUpdatePath]::Directory($path)
+}
 try {
-    if (-not $workRoot.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '更新缓存目录无效。' }
+    $parent = [IO.Path]::GetDirectoryName($workRoot)
+    $cacheRoot = $null
+    foreach ($base in @($env:LOCALAPPDATA, $env:APPDATA)) {
+        try {
+            if (-not [IO.Path]::IsPathRooted($base)) { continue }
+            $alias = [IO.Path]::GetFullPath([IO.Path]::Combine($base, 'Daozai\Updates'))
+        } catch { continue }
+        if ([string]::Equals($parent, $alias, [StringComparison]::OrdinalIgnoreCase)) {
+            $cacheRoot = Join-Path (Resolve-UpdateRoot $base) 'Daozai\Updates'
+            break
+        }
+    }
+    if (-not $cacheRoot) { throw '更新缓存目录无效。' }
+    # 仅解析系统配置根和当前程序所在目录；专用缓存内的目录与目标文件继续逐项检查。
+    $workRoot = Join-Path $cacheRoot ([IO.Path]::GetFileName($workRoot))
     Assert-PlainPath $workRoot
+    $workChecked = $true
+    $targetDir = Resolve-UpdateRoot $targetDir
+    $target = Join-Path $targetDir ([IO.Path]::GetFileName($target))
     Assert-PlainPath $target
     if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw '找不到当前程序。' }
+    $stage = Join-Path $targetDir ('daozai-update-' + [Guid]::NewGuid().ToString('N'))
     $version = (Get-Content -LiteralPath (Join-Path $workRoot 'version.txt') -Raw).Trim()
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '更新版本号无效。' }
     $archive = Join-Path $workRoot 'update.zip'
@@ -31,7 +99,7 @@ try {
     $owned = @(Get-Content -LiteralPath (Join-Path $workRoot 'update-files.txt'))
     if (!$owned.Count -or $owned -notcontains 'recorder/DaozaiRecorder.exe') { throw '缺少录屏组件清单。' }
     foreach ($rel in $owned) {
-        if ($rel -cnotmatch '^(LICENSE|THIRD_PARTY_NOTICES\.txt|recorder/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)$') { throw '无效的组件路径。' }
+        if ($rel -cnotmatch '^(daozai-codex-adapter\.exe|LICENSE|THIRD_PARTY_NOTICES\.txt|recorder/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)$') { throw '无效的组件路径。' }
     }
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -61,14 +129,14 @@ try {
     foreach ($item in $stagedFiles) {
         Assert-PlainPath $item.Destination
         if ($item.WasPresent) {
-            [IO.File]::Replace($item.New, $item.Destination, $item.Backup)
+            Invoke-WithFileRetry { [IO.File]::Replace($item.New, $item.Destination, $item.Backup) }
         } else {
             [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($item.Destination)) | Out-Null
-            [IO.File]::Move($item.New, $item.Destination)
+            Invoke-WithFileRetry { [IO.File]::Move($item.New, $item.Destination) }
         }
         [void]$changes.Add($item)
     }
-    Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden
+    if (-not $NoRestart) { Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden }
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Daozai'
     $registered = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
     if ($registered -and [string]::Equals($registered.InstallLocation.TrimEnd('\'), $targetDir, [StringComparison]::OrdinalIgnoreCase)) {
@@ -92,7 +160,7 @@ try {
         try { $scripts = Join-Path $targetDir 'scripts'; if ((Test-Path -LiteralPath $scripts) -and -not (Get-ChildItem -LiteralPath $scripts -Force)) { Remove-Item -LiteralPath $scripts -Force } } catch { }
     }
     # 只清理已经确认位于专用缓存内的本次更新目录。
-    if ($workRoot.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    if ($workChecked -and [IO.Path]::GetDirectoryName($workRoot) -eq $cacheRoot) {
         try { Assert-PlainPath $workRoot; Remove-Item -LiteralPath $workRoot -Recurse -Force } catch { }
     }
 } catch {
@@ -104,16 +172,16 @@ try {
             else { [IO.File]::Delete($item.Destination) }
         } catch { $keepBackup = $true; $message += " 回滚失败，备份保存在 $stage。" }
     }
-    if ($workRoot.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    if ($workChecked -and [IO.Path]::GetDirectoryName($workRoot) -eq $cacheRoot) {
         [IO.File]::WriteAllText((Join-Path $workRoot 'error.txt'), $message)
     }
-    if (-not $exited -or $ParentProcessId -le 0) { exit 1 }
+    if ($NoRestart -or -not $exited -or $ParentProcessId -le 0) { exit 1 }
     if (!$keepBackup) { Start-Process -FilePath $target -WorkingDirectory $targetDir -WindowStyle Hidden }
     Add-Type -AssemblyName System.Windows.Forms
     [System.Windows.Forms.MessageBox]::Show("更新未完成：$message", '岛仔更新') | Out-Null
     exit 1
 } finally {
-    if (!$keepBackup -and [IO.Directory]::Exists($stage) -and [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -eq $targetDir) {
+    if (!$keepBackup -and $stage -and [IO.Directory]::Exists($stage) -and [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($stage)) -eq $targetDir) {
         Assert-PlainPath $stage
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }

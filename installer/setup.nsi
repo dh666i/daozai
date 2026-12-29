@@ -268,9 +268,28 @@ Section "安装"
   ; 静默安装的 /D 路径同样遵循专用文件夹规则。
   Call EnsureOwnFolder
   Call ValidateDirectory
+  SetErrorLevel 1
   SetOutPath "$INSTDIR"
+  ; 扫描程序可能短暂占用旧文件。写入失败时不能继续登记新版本。
+  SetOverwrite try
+  retry_program:
+    StrCpy $1 10
+  write_program:
+    ClearErrors
+    File /oname=daozai.exe "${SOURCE_EXE}"
+    IfErrors 0 program_ready
+    IntOp $1 $1 - 1
+    ${If} $1 > 0
+      Sleep 200
+      Goto write_program
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法写入岛仔主程序。请关闭占用文件的程序，确认安装目录可写后重试。" /SD IDCANCEL IDRETRY retry_program
+    Abort
+  program_ready:
   SetOverwrite on
-  File /oname=daozai.exe "${SOURCE_EXE}"
+  !ifdef ADAPTER_EXE
+    File /oname=daozai-codex-adapter.exe "${ADAPTER_EXE}"
+  !endif
   File "${PROJECT_DIR}\LICENSE"
   File "${PROJECT_DIR}\THIRD_PARTY_NOTICES.txt"
   !ifdef RECORDER_MANIFEST
@@ -279,6 +298,7 @@ Section "安装"
     SetOutPath "$INSTDIR"
   !endif
   ; 诊断脚本已内嵌在程序里（daozai.exe --collect-diagnostics），清掉测试版留下的单独诊断文件。
+  ; 清理旧测试版安装目录中的独立诊断文件。
   Delete "$INSTDIR\收集岛仔诊断.cmd"
   Delete "$INSTDIR\scripts\collect-diagnostics.ps1"
   RMDir "$INSTDIR\scripts"
@@ -320,12 +340,15 @@ Section "安装"
   IntOp $0 $0 + $3
   ${GetSize} "$INSTDIR" "/M=THIRD_PARTY_NOTICES.txt /S=0K /G=0" $3 $1 $2
   IntOp $0 $0 + $3
+  ${GetSize} "$INSTDIR" "/M=daozai-codex-adapter.exe /S=0K /G=0" $3 $1 $2
+  IntOp $0 $0 + $3
   IntOp $0 $0 + 8
   !ifdef RECORDER_SIZE_KB
     IntOp $0 $0 + ${RECORDER_SIZE_KB}
   !endif
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
   Delete "$INSTDIR\uninstall.ps1"
+  SetErrorLevel 0
 SectionEnd
 
 Function un.onInit
@@ -336,6 +359,7 @@ FunctionEnd
 Section "Uninstall"
   Call un.CheckClosed
   Delete "$INSTDIR\daozai.exe"
+  Delete "$INSTDIR\daozai-codex-adapter.exe"
   Delete "$INSTDIR\daozai-previous.exe"
   Delete "$INSTDIR\daozai-v0.2-backup.exe"
   Delete "$INSTDIR\LICENSE"

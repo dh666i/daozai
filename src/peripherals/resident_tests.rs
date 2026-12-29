@@ -1,15 +1,14 @@
 use super::*;
-use crate::bt::{Device, DeviceKind, Power, Snapshot};
+use crate::bt::{Device, DeviceKind, BatterySource, BatteryReading};
 use crate::model::Dock;
 
 fn select_mouse(h: &mut H) {
     let device = Device {
         id: "mouse".into(), name: "测试鼠标".into(), battery: Some(73), kind: DeviceKind::Mouse,
+        reading: Some(BatteryReading::new(73, BatterySource::Gatt, std::time::Instant::now(), Some(true))),
+        ..Default::default()
     };
-    let power = Power { charging: Some(true), full: false, observed_at: std::time::Instant::now() };
-    h.app.sync_bluetooth_power(&Snapshot {
-        devices: vec![device], power: [("mouse".to_owned(), power)].into_iter().collect(),
-    });
+    h.app.peripherals.update_bt(&[device]);
     h.app.settings.peripheral_pin = "bt-mouse".into();
 }
 

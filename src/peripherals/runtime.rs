@@ -132,7 +132,7 @@ impl History {
                 entry.anchor,
             );
             if entry.observe(now, d) {
-                events.push(d.name.clone());
+                events.push(d.id.clone());
             }
             changed |= before
                 != (

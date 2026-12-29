@@ -5,7 +5,7 @@
 std::atomic_bool done{false};
 
 // Dedicated, non-activating bottom window. Each frame has a binary counter
-// and known scRGB highlights. No desktop content is sampled.
+// and known scRGB levels. No desktop content is sampled.
 void draw(std::promise<HWND>& promise) try {
     winrt::init_apartment();
     Display d;
@@ -49,7 +49,9 @@ void draw(std::promise<HWND>& promise) try {
         }
         float gray[]{0.1f, 0.1f, 0.1f, 1};
         ctx->ClearRenderTargetView(rtv.get(), gray);
-        float levels[] = {0, 0.1f, 0.5f, 1, 2, 3, 4, 6, 8, 10, 12.5, 25};
+        constexpr float highlights[]{0, 0.1f, 0.5f, 1, 2, 3, 4, 6, 8, 10, 12.5, 25};
+        constexpr float ramp[]{0, 0.015f, 0.03f, 0.06f, 0.125f, 0.20f, 0.30f, 0.4f, 0.5f, 0.65f, 0.8f, 1.0f};
+        const auto& levels = d.hdr ? highlights : ramp;
         for (int j = 0; j < 12; j++) {
             float v = levels[j];
             float a[] = {v, v, v, 1};
@@ -79,8 +81,10 @@ int wmain(int argc, wchar_t** argv) try {
     check_hresult(MFStartup(MF_VERSION));
     Options opt(argc, argv);
     Display d;
-    if (!d.hdr || d.width < 880 || d.height < 280)
-        throw std::runtime_error("Test requires an HDR monitor.");
+    if (d.width < 880 || d.height < 280)
+        throw std::runtime_error("Test requires a display of at least 880 x 280.");
+    if (!d.hdr && !opt.sdr)
+        throw std::runtime_error("HDR unavailable. Use -SdrOnly to test native SDR recording.");
     if (opt.system || opt.mic)
         throw std::runtime_error("Only silent tests are supported.");
     Audio audio(false, false);

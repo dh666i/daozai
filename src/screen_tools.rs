@@ -178,13 +178,13 @@ impl ScreenTools {
     pub(crate) fn draw_recorder(&mut self, c: &Card, cmds: &mut Vec<Cmd>, settings: &mut crate::model::Settings) {
         let phase = self.recording.as_ref().map(|r| r.phase);
         let status = match phase {
-            None => "主显示器",
-            Some(Phase::Starting) => "正在准备",
-            Some(Phase::Recording) => "录制中",
-            Some(Phase::Paused) => "已暂停",
-            Some(Phase::Pausing) => "正在暂停",
-            Some(Phase::Resuming) => "正在继续",
-            Some(Phase::Stopping) => "正在保存",
+            None => crate::tr!("主显示器", "Primary display"),
+            Some(Phase::Starting) => crate::tr!("正在准备", "Preparing"),
+            Some(Phase::Recording) => crate::tr!("录制中", "Recording"),
+            Some(Phase::Paused) => crate::tr!("已暂停", "Paused"),
+            Some(Phase::Pausing) => crate::tr!("正在暂停", "Pausing"),
+            Some(Phase::Resuming) => crate::tr!("正在继续", "Resuming"),
+            Some(Phase::Stopping) => crate::tr!("正在保存", "Saving"),
         };
         let status_color = match phase {
             Some(Phase::Recording) => theme::RED_TOP,
@@ -196,7 +196,7 @@ impl ScreenTools {
         let time = self.timer_label().unwrap_or_else(|| "00:00".into());
         c.centered_text(43.0, 72.0, &time, 26.0, W::Semibold, theme::WHITE, H::Left);
 
-        let start_stop = if phase.is_some() { "停止并保存" } else { "开始录制" };
+        let start_stop = if phase.is_some() { crate::tr!("停止并保存", "Stop & save") } else { crate::tr!("开始录制", "Record") };
         let can_stop = matches!(phase, Some(Phase::Recording | Phase::Paused));
         let can_record = phase.is_none() || can_stop;
         let action_card = if can_record { c.clone() } else { c.ghost().faded(0.48) };
@@ -216,24 +216,24 @@ impl ScreenTools {
             let transport = if can_stop { c.clone() } else { c.ghost().faded(0.48) };
             let (response, inner) = capsule(&transport, 324.0, 37.0, 53.0, 31.0, "recorder-pause", theme::BTN, theme::BTN_HOVER);
             crate::paint::play_pause(&inner, 350.5, 52.5, 12.0, if paused { 0.0 } else { 1.0 }, theme::WHITE);
-            if response.on_hover_text(if paused { "继续录制" } else { "暂停录制" }).clicked() && can_stop {
+            if response.on_hover_text(if paused { crate::tr!("继续录制", "Resume") } else { crate::tr!("暂停录制", "Pause") }).clicked() && can_stop {
                 self.error = if paused { self.control("resume", Phase::Resuming) } else { self.control("pause", Phase::Pausing) }.err();
             }
         }
 
         let audio = if phase.is_none() { c.clone() } else { c.ghost().faded(0.70) };
-        let system_changed = audio_switch(&audio, 211.0, "系统声音", &mut settings.record_system_audio);
-        let mic_changed = audio_switch(&audio, 302.0, "麦克风", &mut settings.record_microphone);
+        let system_changed = audio_switch(&audio, 211.0, crate::tr!("系统声音", "System"), &mut settings.record_system_audio);
+        let mic_changed = audio_switch(&audio, 302.0, crate::tr!("麦克风", "Mic"), &mut settings.record_microphone);
         if system_changed || mic_changed { settings.save(); }
-        if button(c, 43.0, 101.0, 76.0, "录屏目录", theme::BTN) {
+        if button(c, 43.0, 101.0, 76.0, crate::tr!("录屏目录", "Folder"), theme::BTN) {
             self.open_directory(cmds);
         }
         let profile = self.recording.as_ref().and_then(|r| r.mode.as_deref()).unwrap_or(
-            if settings.record_hdr { "原分辨率 · 自动 HDR · 最高帧率" } else { "原分辨率 · SDR · 最高帧率" }
+            if settings.record_hdr { crate::tr!("原分辨率 · 自动 HDR · 最高帧率", "Native · Auto HDR · Max FPS") } else { crate::tr!("原分辨率 · SDR · 最高帧率", "Native · SDR · Max FPS") }
         );
         c.centered_text(211.0, 112.5, profile, 10.0, W::Regular, theme::GRAY, H::Left);
         if let Some(path) = self.recent.as_ref() {
-            if button(c, 125.0, 101.0, 76.0, "上次录屏", theme::BTN) { cmds.push(Cmd::Open(path.clone())); }
+            if button(c, 125.0, 101.0, 76.0, crate::tr!("上次录屏", "Last video"), theme::BTN) { cmds.push(Cmd::Open(path.clone())); }
         }
     }
 

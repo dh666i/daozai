@@ -5,6 +5,8 @@ use crate::theme::{self, W};
 use crate::pet_expressions::Expression;
 use eframe::egui::Color32;
 
+pub(crate) mod preview;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PetState {
     Awake,
@@ -86,6 +88,62 @@ mod tests {
     }
 
     #[test]
+    fn tilted_eyes_keep_a_uniform_width_during_the_worried_transition() {
+        use eframe::egui::{self, Pos2, Rect, Vec2};
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let ctx = egui::Context::default();
+            let mut raster = crate::preview_raster::Raster::new(64, 64);
+            let mut pet = Pet::default();
+            for frame in 1..=8 {
+                pet.step(PetState::Worried, 0.0, 1.0 / 60.0, [0.0; 2], true);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(32.0))),
+                    viewports: std::iter::once((
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo {
+                            native_pixels_per_point: Some(scale),
+                            ..Default::default()
+                        },
+                    ))
+                    .collect(),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            pet.draw_face(
+                                &Card::new(ui, Pos2::ZERO, ui.max_rect()),
+                                16.0,
+                                None,
+                                Color32::WHITE,
+                            );
+                        });
+                });
+                raster.buf.fill([0.0; 4]);
+                raster.update_textures(&output.textures_delta);
+                raster.draw(&ctx.tessellate(output.shapes, scale), scale);
+                for (x, eye) in [10.4, 21.6].into_iter().zip(&pet.eyes) {
+                    let x = (x * scale) as usize;
+                    let width = |row: usize| {
+                        raster.buf[row * 64 + x - 6..row * 64 + x + 7]
+                            .iter()
+                            .map(|p| p[3])
+                            .sum::<f32>()
+                    };
+                    let center = ((14.5 + pet.y + eye.y + pet.gaze[1]) * scale) as usize;
+                    let widest = (center - 5..=center + 5).map(width).fold(0.0, f32::max);
+                    let middle = width(center);
+                    assert!(
+                        middle > 2.0 && widest - middle < 0.15,
+                        "scale={scale} frame={frame} x={x} middle={middle} widest={widest}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn open_eyes_do_not_narrow_between_the_caps() {
         use eframe::egui::{self, Pos2, Rect, Vec2};
         for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
@@ -112,6 +170,86 @@ mod tests {
                         "scale={ppp} offset={offset} middle={} widest={widest}", width(middle));
                 }
             }
+        }
+    }
+    #[test]
+    fn open_eyes_have_a_solid_center_at_fractional_scales() {
+        use eframe::egui::{self,Pos2,Rect,Vec2};
+        for scale in [1.0,1.25,1.5,1.75,2.0,2.25] {
+            let ctx=egui::Context::default();
+            let input=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::splat(32.0))),
+                viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(scale),..Default::default()})).collect(),..Default::default()};
+            let output=ctx.run(input,|ctx|{egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+                let c=Card::new(ui,Pos2::ZERO,ui.max_rect());
+                Pet::default().draw_face(&c,16.0,None,Color32::WHITE);
+            });});
+            let mut raster=crate::preview_raster::Raster::new(80,80);
+            raster.update_textures(&output.textures_delta);
+            raster.draw(&ctx.tessellate(output.shapes,scale),scale);
+            for x in [10.4,21.6] {
+                let mut widths=Vec::new();
+                for y in (12.5*scale) as usize..=(16.5*scale) as usize {
+                    let alpha=raster.buf[y*raster.w+(x*scale) as usize][3];
+                    assert!(alpha>0.95,"缩放 {scale} 眼睛中心在第 {y} 行透底，透明度 {alpha}");
+                    let pixels=&raster.buf[y*raster.w+(x*scale) as usize-6..y*raster.w+(x*scale) as usize+7];
+                    widths.push(pixels.iter().map(|p|p[3]).sum::<f32>());
+                }
+                let middle=widths[widths.len()/2];
+                assert!(widths.iter().all(|w|w-middle<0.15),"缩放 {scale} 眼睛中段比圆头窄 {widths:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn living_pet_looks_in_the_pointer_direction_without_locking_in_a_corner() {
+        assert_eq!(pointer_gaze(0.0,0.0),[0.0;2]);
+        let right=pointer_gaze(640.0,80.0);
+        let down=pointer_gaze(80.0,640.0);
+        assert!(right[0]>down[0] && down[1]>right[1]);
+        assert_eq!(pointer_gaze(-640.0,-80.0),right.map(|v|-v));
+        let far=pointer_gaze(9000.0,-3000.0);
+        assert!(far[0]<=4.5 && far[1]>=-2.5);
+    }
+    #[test]
+    fn living_pet_leans_against_motion_then_settles_at_different_refresh_rates() {
+        for hz in [20,60,144] {
+            let mut pet=Pet::default();
+            let dt=1.0/hz as f32;
+            for _ in 0..hz/2 {pet.follow_drag(1.2,dt);}
+            assert!(pet.lean.pos < -2.0);
+            for _ in 0..hz/2 {pet.follow_drag(-1.2,dt);}
+            assert!(pet.lean.pos > 2.0);
+            for _ in 0..hz {pet.follow_drag(0.0,dt);}
+            assert_eq!(pet.lean.pos,0.0);
+        }
+    }
+    #[test]
+    fn living_pet_props_respect_snapshots_sleep_and_existing_reactions() {
+        let mut pet=Pet::default();
+        pet.environment(false,[None,Some(85.0)],23);
+        assert_eq!(pet.prop(),Some(Prop::Fan));
+        pet.environment(false,[Some(82.0),None],23);
+        assert_eq!(pet.prop(),Some(Prop::Fan));
+        pet.environment(false,[Some(79.0),None],23);
+        assert_eq!(pet.prop(),None);
+        pet.state=PetState::Worried;
+        pet.environment(true,[Some(86.0),None],23);
+        assert_eq!(pet.prop(),Some(Prop::Battery));
+        pet.environment(false,[None,None],23);
+        assert_eq!(pet.prop(),None,"断网时不抱电池");
+        pet.state=PetState::Awake;
+        assert_eq!(pet.prop(),None,"停采后不保留风扇");
+        pet.state=PetState::Dozing;
+        assert_eq!(pet.prop(),Some(Prop::Blanket));
+        pet.state=PetState::Sleeping;
+        pet.environment(false,[None,None],5);
+        assert_eq!(pet.prop(),Some(Prop::Blanket));
+        pet.environment(false,[None,None],6);
+        assert_eq!(pet.prop(),None);
+        for state in [PetState::Happy,PetState::Satisfied,PetState::Focused,PetState::Waking] {
+            pet.state=state;
+            pet.environment(true,[Some(88.0),None],0);
+            assert_eq!(pet.prop(),None);
         }
     }
     #[test]
@@ -345,6 +483,60 @@ fn gesture(age: f32, start: f32, peak: f32, end: f32) -> f32 {
     smoothstep(start, peak, age) * (1.0 - smoothstep(peak, end, age))
 }
 
+/// 两轴共用距离，指针走远时仍可分辨方向，靠近眼睛时平滑回正。
+pub(crate) fn pointer_gaze(dx:f32,dy:f32)->[f32;2] {
+    let scale=(dx*dx+dy*dy+76.0*76.0).sqrt();
+    [4.5*dx/scale,2.5*dy/scale]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prop { Battery, Fan, Blanket }
+
+fn battery(c:&Card,cx:f32,t:f32) {
+    let y=19.8+0.35*(t*2.2).sin();
+    c.fill(cx-8.0,y,15.5,7.5,2.0,theme::BTN);
+    c.stroke(cx-8.0,y,15.5,7.5,2.0,1.1,theme::RED_TOP);
+    c.fill(cx+8.2,y+2.2,1.7,3.1,0.8,theme::RED_TOP);
+    c.fill(cx-6.2,y+1.6,3.2,4.3,0.8,theme::RED_TOP);
+    for x in [-9.6,6.0] {c.fill(cx+x,y+0.3,4.0,3.6,1.8,theme::WHITE);}
+}
+
+fn fan(c:&Card,cx:f32,t:f32) {
+    let x=cx+13.2;
+    let y=16.8+0.5*(t*2.0).sin();
+    let mint=Color32::from_rgb(103,233,208);
+    c.fill(x-1.2,y+4.8,2.4,6.0,1.2,mint);
+    c.fill(x-2.6,y+6.6,4.3,3.1,1.5,theme::WHITE);
+    c.ring(x,y,5.2,1.0,mint);
+    for blade in 0..3 {
+        let (dy,dx)=(t*7.5+blade as f32*std::f32::consts::TAU/3.0).sin_cos();
+        c.circle(x+dx*2.7,y+dy*2.7,1.65,mint);
+    }
+    c.circle(x,y,1.0,theme::WHITE);
+    crate::paint::droplet(c,cx-13.5,9.0+0.7*(t*3.0).sin(),2.8,theme::CYAN);
+}
+
+fn blanket(c:&Card,cx:f32,t:f32) {
+    let y=19.7+0.55*(t*1.2).sin();
+    let lilac=Color32::from_rgb(187,175,255);
+    c.fill(cx-13.5,y,27.0,27.5-y,3.5,Color32::from_rgb(113,100,208));
+    c.fill(cx-13.5,y,27.0,2.8,1.4,lilac);
+    for x in [-7.5,0.0,7.5] {c.circle(cx+x,24.8,0.85,lilac);}
+    for x in [-9.0,5.0] {c.fill(cx+x,y-0.9,4.0,3.2,1.6,theme::WHITE);}
+}
+
+fn headphones(c:&Card,cx:f32,y:f32) {
+    let blue=Color32::from_rgb(125,193,255);
+    let arch=[(-12.7,14.2),(-12.2,10.8),(-10.4,7.8),(-7.4,5.6),(-4.0,4.5),(0.0,4.1),
+        (4.0,4.5),(7.4,5.6),(10.4,7.8),(12.2,10.8),(12.7,14.2)];
+    c.path(&arch.map(|(x,v)|(cx+x,y+v)),1.6,blue);
+    for side in [-1.0,1.0] {
+        let x=cx+side*12.4;
+        c.fill(x-2.2,y+11.8,4.4,7.8,2.2,blue);
+        c.fill(x+side*1.8-0.85,y+13.3,1.7,4.8,0.8,theme::WHITE);
+    }
+}
+
 fn microphone(c:&Card,cx:f32,y:f32,movement:SingingMotion){
     let (head,angle)=movement.microphone();
     let point=|s:f32,v:f32|(cx+head[0]+s*angle.cos()-v*angle.sin(),y+head[1]+s*angle.sin()+v*angle.cos());
@@ -376,11 +568,11 @@ struct Eye {
 impl Eye {
     fn open(height: f32) -> Self { Self { height, spread: 0.0, curve: 0.0, y: 0.0, tilt: 0.0 } }
     fn arc(spread: f32, curve: f32) -> Self { Self { spread, curve, ..Self::open(0.0) } }
-    fn draw_straight(&self, c: &Card, x: f32, y: f32, radius: f32) {
+    fn draw_straight(&self, c: &Card, x: f32, y: f32, radius: f32, ink: Color32) {
         use eframe::egui::vec2;
         let axis = vec2(self.spread, self.height * 0.5 + self.tilt);
         if axis.length() < 0.01 {
-            c.circle(x, y, radius, theme::WHITE);
+            c.circle(x, y, radius, ink);
             return;
         }
         let along = axis.normalized();
@@ -394,7 +586,7 @@ impl Eye {
             let p = (axis + (side * cos + along * sin) * radius) * sign;
             *point = (x + p.x, y + p.y);
         }
-        c.poly(&outline, theme::WHITE);
+        c.poly(&outline, ink);
     }
     fn follow(&mut self, goal: Self, dt: f32) {
         self.height = approach(self.height, goal.height, 17.0, dt);
@@ -412,7 +604,15 @@ pub(crate) struct Pet {
     pub last_idle: f64,
     pub hovered: bool,
     pub worried: bool,
+    low_battery: bool,
+    hot: bool,
+    night: bool,
+    lean: crate::anim::Spring,
     pub expressions: crate::pet_expressions::Expressions,
+    #[cfg(feature="sdk-js")]
+    body: Option<std::sync::Arc<crate::sdk_spike::local::pet_body::Body>>,
+    #[cfg(feature="sdk-js")]
+    body_player: crate::sdk_spike::local::pet_body::Player,
     age: f32,
     music_age:f32,
     eyes: [Eye; 2],
@@ -423,11 +623,59 @@ pub(crate) struct Pet {
 impl Default for Pet {
     fn default() -> Self {
         Self { state: PetState::Awake, reaction: None, waking_until: 0.0, last_idle: 0.0,
-            hovered: false, worried: false, expressions:Default::default(), age: 0.0, music_age:0.0, eyes: [Eye::open(4.4); 2], gaze: [0.0; 2], y: 0.0 }
+            hovered: false, worried: false, expressions:Default::default(), age: 0.0, music_age:0.0, eyes: [Eye::open(4.4); 2], gaze: [0.0; 2], y: 0.0,
+            low_battery:false, hot:false, night:false, lean:crate::anim::Spring::new(0.0,320.0,0.55),
+            #[cfg(feature="sdk-js")]
+            body: None,
+            #[cfg(feature="sdk-js")]
+            body_player: Default::default(),
+        }
     }
 }
 
 impl Pet {
+    pub fn environment(&mut self,low_battery:bool,temperatures:[Option<f32>;2],hour:usize) {
+        self.low_battery=low_battery;
+        // 沿用性能页高温色的阈值，降温后留出 5℃ 回差，避免反复收放。
+        let threshold=if self.hot {80.0}else{85.0};
+        self.hot=temperatures.into_iter().flatten().any(|t|t.is_finite() && t>=threshold);
+        self.night=!(6..23).contains(&hour);
+    }
+
+    fn prop(&self)->Option<Prop> {
+        match self.state {
+            PetState::Worried if self.low_battery=>Some(Prop::Battery),
+            PetState::Awake | PetState::Curious if self.hot=>Some(Prop::Fan),
+            PetState::Dozing | PetState::Sleeping if self.night=>Some(Prop::Blanket),
+            _=>None,
+        }
+    }
+
+    pub fn follow_drag(&mut self,speed:f32,dt:f32) {
+        if speed==0.0 && self.lean.pos==0.0 && self.lean.vel==0.0 {return;}
+        self.lean.target=(-speed*3.5).clamp(-3.5,3.5);
+        self.lean.step(dt);
+        if speed==0.0 && self.lean.settled(3.5) {self.lean.snap(0.0);}
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn set_body(&mut self, body: Option<std::sync::Arc<crate::sdk_spike::local::pet_body::Body>>) {
+        match (&self.body, &body) {
+            (None, None) => return,
+            (Some(previous), Some(next)) if std::sync::Arc::ptr_eq(previous, next) => return,
+            _ => {}
+        }
+        if body.is_some() { self.age = 0.0; }
+        self.body = body;
+        self.body_player = Default::default();
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn body_frame_delay(&self) -> Option<std::time::Duration> {
+        if !crate::bar_layout::animations_enabled() { return None; }
+        self.body.as_ref()?.frame_delay(self.state, self.age)
+    }
+
     pub fn react(&mut self, state: PetState) { self.reaction = Some((state, self.expressions.react(state))); self.age = 0.0; }
     /// 反馈只在实际可见时计时，避免用户还在面板里操作时就播完。
     pub fn advance(&mut self, dt: f32, visible: bool) {
@@ -454,6 +702,13 @@ impl Pet {
             if let Some((expression,time))=music_segment_at(self.music_age).expression {self.expressions.play_at(expression,time);}
         }
         self.follow_pose(t, dt, gaze, crate::bar_layout::animations_enabled());
+    }
+
+    // 插件自行控制表情时间轴。直接取指定状态的眼形，不推进宿主的随机表情或眨眼。
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn set_canvas_pose(&mut self, state: PetState) {
+        self.state = state;
+        self.follow_pose(0.0, 1.0, [0.0; 2], false);
     }
 
     fn follow_pose(&mut self, t: f64, dt: f32, gaze: [f32; 2], motion: bool) {
@@ -551,7 +806,16 @@ impl Pet {
                 look = [0.0; 2];
             },
         }
-        if self.expressions.current().is_some() {eyes=[Eye::open(4.4);2];look=[0.0;2];y=0.0;}
+        if self.expressions.current().is_some() {
+            eyes=[Eye::open(4.4);2];y=0.0;
+            if !matches!(state,PetState::Awake|PetState::Curious) {look=[0.0;2];}
+        } else {
+            match self.prop() {
+                Some(Prop::Battery)=>{look=[gaze[0]*0.45,0.25];y=-1.0;},
+                Some(Prop::Fan)=>{look=[-2.4+gaze[0]*0.4,gaze[1]*0.55];eyes[1].height*=0.55;},
+                _=>{},
+            }
+        }
         if motion && self.expressions.current().is_none() && matches!(state, PetState::Awake | PetState::Curious | PetState::Focused | PetState::Worried) {
             let start = 2.0 + crate::anim::hash01((t / 5.6).floor() as u64) * 2.7;
             let blink = ((t % 5.6) as f32 - start) / 0.18;
@@ -560,27 +824,65 @@ impl Pet {
             }
         }
         for (eye, goal) in self.eyes.iter_mut().zip(eyes) { eye.follow(goal, eye_dt); }
-        for (axis, goal) in self.gaze.iter_mut().zip(look) { *axis = approach(*axis, goal, 10.0, dt); }
+        for (axis, goal) in self.gaze.iter_mut().zip(look) { *axis = approach(*axis, goal, 15.0, dt); }
         self.y = approach(self.y, y, 14.0, dt);
     }
 
-    pub fn draw(&mut self, c: &Card, cx: f32, _t: f64, _palette:Option<crate::skin_paint::Palette>) {
-        if self.expressions.draw(c,cx) {return;}
+    fn draw_face(&mut self, c: &Card, cx: f32, palette:Option<crate::skin_paint::Palette>, ink:Color32) -> bool {
+        if self.expressions.current().is_some() {
+            let dx=if matches!(self.state,PetState::Awake|PetState::Curious){self.gaze[0]*0.55}else{0.0};
+            return self.expressions.draw(c,cx+dx,palette);
+        }
         for (i, eye) in self.eyes.iter().enumerate() {
             let x = cx + if i == 0 { -5.6 } else { 5.6 } + self.gaze[0];
             let y = 14.5 + self.y + eye.y + self.gaze[1];
             let stroke=if self.state==PetState::Music {3.6-0.8*smoothstep(0.5,1.5,eye.spread.abs())}else{3.6};
+            if eye.spread.abs()<0.01 && eye.curve.abs()<0.01 {
+                // 直眼一次填满，避免圆头与线段在两端重复叠色，显得中间变细。
+                let h=stroke+(eye.height+2.0*eye.tilt).abs();
+                let rect=c.rect(x-stroke*0.5,y-h*0.5,stroke,h);
+                c.painter.add(eframe::egui::epaint::RectShape::filled(rect,u8::MAX,ink).with_round_to_pixels(false));
+                continue;
+            }
             if eye.curve.abs() < 0.01 {
-                eye.draw_straight(c, x, y, stroke / 2.0);
+                eye.draw_straight(c, x, y, stroke / 2.0, ink);
                 continue;
             }
             let points: Vec<_> = (0..=12).map(|n| {
                 let q = n as f32 / 6.0 - 1.0;
                 (x + q * eye.spread, y + q * (eye.height / 2.0 + eye.tilt) + (1.0 - q*q) * eye.curve)
             }).collect();
-            c.path(&points, stroke, theme::WHITE);
+            c.path(&points, stroke, ink);
             // 圆端点保持胶囊眼睛的轮廓。
-            for p in [points[0], points[12]] { c.circle(p.0, p.1, stroke/2.0, theme::WHITE); }
+            for p in [points[0], points[12]] { c.circle(p.0, p.1, stroke/2.0, ink); }
+        }
+        false
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn draw_canvas_face(&mut self,c:&Card,cx:f32,palette:Option<crate::skin_paint::Palette>,ink:Color32) {
+        self.draw_face(c,cx,palette,ink);
+    }
+
+    pub fn draw(&mut self, c: &Card, cx: f32, t: f64, palette:Option<crate::skin_paint::Palette>) {
+        let cx=cx+self.lean.pos.clamp(-3.5,3.5);
+        #[cfg(feature="sdk-js")]
+        if let Some(body) = &self.body {
+            let age = if crate::bar_layout::animations_enabled() { self.age } else { 0.0 };
+            if self.body_player.draw(body, &c.painter, c.rect(cx-24.0,0.0,48.0,30.0), self.state, age) {
+                return;
+            }
+        }
+        let animate=crate::bar_layout::animations_enabled();
+        let bob=(animate && self.state==PetState::Music).then(||c.shifted(0.0,(self.music_age*10.0).sin()*0.72));
+        let c=bob.as_ref().unwrap_or(c);
+        if self.draw_face(c,cx,palette,theme::WHITE) {return;}
+        let t=if animate {t as f32}else{0.0};
+        match self.prop() {
+            Some(Prop::Battery)=>battery(c,cx,t),
+            Some(Prop::Fan)=>fan(c,cx,t),
+            Some(Prop::Blanket)=>blanket(c,cx,t),
+            None=>{},
         }
         match self.state {
             PetState::Dozing | PetState::Sleeping => {
@@ -602,7 +904,7 @@ impl Pet {
                 let movement = SingingMotion::at(segment.elapsed, crate::bar_layout::animations_enabled());
                 self.draw_music(&c.faded(smoothstep(0.0,1.0,segment.elapsed)), cx, segment.pose, movement);
             },
-            PetState::Worried => {
+            PetState::Worried if !self.low_battery => {
                 c.fill(cx+17.0,8.0,1.6,4.2,0.8,theme::YELLOW);
                 c.circle(cx+17.8,14.5,0.9,theme::YELLOW);
             },

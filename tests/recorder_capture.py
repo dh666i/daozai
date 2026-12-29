@@ -9,7 +9,8 @@ import time
 import numpy as np
 
 
-def record(path, hdr):
+def record(path, expected):
+    hdr = expected == "HDR"
     cmd = [sys.argv[1], "--output", str(path)] + ([] if hdr else ["--sdr"])
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                           encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW) as p:
@@ -17,14 +18,15 @@ def record(path, hdr):
         timer.start()
         try:
             mode = p.stdout.readline().split()
-            assert mode[0:1] == ["MODE"] and mode[4] == ("HDR" if hdr else "MAPPED"), mode
+            assert len(mode) == 6 and mode[0] == "MODE" and mode[4] == expected, mode
+            print(" ".join(mode))
             assert p.stdout.readline().strip() == "READY"
             time.sleep(1)
             p.stdin.write("pause\n")
             p.stdin.flush()
             assert p.stdout.readline().strip() == "PAUSED"
             time.sleep(0.5)
-            if hdr:
+            if expected != "MAPPED":
                 p.stdin.write("resume\n")
                 p.stdin.flush()
                 assert p.stdout.readline().strip() == "RESUMED"
@@ -41,12 +43,13 @@ def record(path, hdr):
                 p.kill()
             timer.cancel()
     duration = int(stats[2]) / 10_000_000
-    assert abs(duration - (2 if hdr else 1)) < 0.4, duration
+    assert abs(duration - (1 if expected == "MAPPED" else 2)) < 0.4, duration
     return int(stats[1]), duration
 
 
-def verify(path, hdr):
-    frames, duration = record(path, hdr)
+def verify(path, expected):
+    hdr = expected == "HDR"
+    frames, duration = record(path, expected)
     raw = subprocess.run([
         "ffmpeg", "-hide_banner", "-i", str(path), "-an", "-vf", "crop=768:160:100:100",
         "-fps_mode", "passthrough", "-enc_time_base", "1:1000000", "-pix_fmt",
@@ -63,6 +66,8 @@ def verify(path, hdr):
         print("PQ luminance (nits)", nits.round(1))
     else:
         assert levels[0] < 20 and levels[2] < levels[3] < levels[5] < levels[-1] <= 236, levels
+        if expected == "SDR":
+            assert np.all(np.diff(levels) > 0) and levels[-1] >= 230, levels
         print("SDR luma", levels)
     bits = y[:, 132, 32::64]
     threshold = (int(bits.min()) + int(bits.max())) / 2
@@ -73,5 +78,5 @@ def verify(path, hdr):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    for is_hdr in (True, False):
-        verify(pathlib.Path(tmp) / ("hdr.mp4" if is_hdr else "sdr.mp4"), is_hdr)
+    for mode in (["SDR"] if "--sdr-only" in sys.argv[2:] else ["HDR", "MAPPED"]):
+        verify(pathlib.Path(tmp) / (mode.lower() + ".mp4"), mode)

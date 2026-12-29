@@ -1,6 +1,6 @@
 //! Windows 消息客户端的通用生命周期、窗口检查和后台唤起。
 use super::{AccountHistory,Capture,Messenger,OpenError,Target,Unread};
-use crate::model::Settings;
+use crate::model::{Settings,WechatWakeMethod,KeyCombination};
 use std::{collections::HashMap,sync::mpsc,time::{Duration,Instant}};
 use windows::{core::{w,PCWSTR,PWSTR},Win32::{
     Foundation::{CloseHandle,HWND,LPARAM},
@@ -8,9 +8,12 @@ use windows::{core::{w,PCWSTR,PWSTR},Win32::{
     UI::WindowsAndMessaging::*,
 }};
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct TaskbarNotice {pub(crate) pid:u32,pub(crate) window:isize,pub(crate) started:Option<u64>}
+
 pub(crate) trait TaskbarSource {
     fn registered(&self)->bool;
-    fn take(&self)->Vec<(u32,isize)>;
+    fn take(&self)->Vec<TaskbarNotice>;
     fn forget(&self,pid:u32);
 }
 pub(crate) struct NativeAdapter {
@@ -19,14 +22,15 @@ pub(crate) struct NativeAdapter {
     pub accounts:Option<fn(&[String])->Option<Vec<Target>>>,
     pub ready:fn(Target)->bool,
     pub strict_window:bool,
-    pub open:fn(Unread,&[String],bool)->Result<(),OpenError>,
+    pub open:fn(Target,&[String],bool)->Result<Target,OpenError>,
     pub taskbar:Option<fn(eframe::egui::Context)->Result<Box<dyn TaskbarSource>,String>>,
 }
 pub(crate) fn client_paths(source:Messenger)->Vec<String>{(source.adapter().native.paths)()}
 pub(crate) fn client_main_frame(source:Messenger,class:&str,style:u32,extended:u32)->bool{(source.adapter().native.main_frame)(class,style,extended)}
 pub(crate) fn frame_style(class:&str,style:u32,extended:u32)->bool{
     let frame=(WS_SYSMENU|WS_MINIMIZEBOX).0;let resizable=(WS_CAPTION|WS_THICKFRAME|WS_MINIMIZEBOX).0;
-    (style&frame==frame || (class.starts_with("Qt") || class=="Chrome_WidgetWin_1") && style&resizable==resizable)
+    style&WS_CHILD.0==0
+        && (style&frame==frame || (class.starts_with("Qt") || class=="Chrome_WidgetWin_1") && style&resizable==resizable)
         && extended&(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0==0
 }
 pub fn describe_foreground()->String{unsafe{let window=GetForegroundWindow();format!("{:#x} {} 进程 {}",window.0 as usize,class_name(window),window_pid(window))}}
@@ -42,8 +46,8 @@ pub(crate) fn describe_window(window:HWND)->String{unsafe{
     format!("{:#x} {}{}{} 进程 {}",window.0 as usize,class_name(window),
         if IsWindowVisible(window).as_bool(){""}else{" 隐藏"},if IsIconic(window).as_bool(){" 最小化"}else{""},window_pid(window))
 }}
-fn wake_line(head:&str,steps:&[String],result:&Result<(),OpenError>,elapsed:Duration)->String{
-    let outcome=match result{Ok(())=>"已发出打开请求".to_string(),Err(error)=>format!("失败 {error:?}")};
+fn wake_line(head:&str,steps:&[String],error:Option<&OpenError>,elapsed:Duration)->String{
+    let outcome=match error{None=>"已发出打开请求".to_string(),Some(error)=>format!("失败 {error:?}")};
     let steps=if steps.is_empty(){"-".to_string()}else{steps.join(" → ")};
     format!("{head} → {steps} → 结果:{outcome} 用时{}ms",elapsed.as_millis())
 }
@@ -119,18 +123,79 @@ pub(crate) fn window_pid(hwnd:HWND)->u32{
 }
 
 pub(crate) unsafe fn foreground_main_pid(source:Messenger,paths:&[String])->Option<u32>{
-    let hwnd=GetForegroundWindow();
-    if IsIconic(hwnd).as_bool() || !visible_main_frame(hwnd,source) || !matches(hwnd,paths){return None;}
-    if Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
-    let pid=window_pid(hwnd);
+    main_pid_at_window(GetForegroundWindow(),source,paths)
+}
+
+unsafe fn main_pid_at_window(hwnd:HWND,source:Messenger,paths:&[String])->Option<u32>{
+    if IsIconic(hwnd).as_bool(){return None;}
+    let pid=if visible_main_frame(hwnd,source){
+        if !matches(hwnd,paths) || Messenger::OFFICE.contains(&source) && !super::desktop::main_window(hwnd,source){return None;}
+        window_pid(hwnd)
+    }else{
+        if !IsWindowVisible(hwnd).as_bool(){return None;}
+        hosted_chat_pid(hwnd,source,paths)?
+    };
     Some(if source==Messenger::Wechat{crate::wechat::account_pid(pid,paths)}else{pid})
+}
+
+// 后台账号的容器可能仍有可见样式。用宿主坐标判断实际露出的容器。
+unsafe fn active_pane(host:HWND,pane:HWND)->bool{
+    use windows::Win32::{Foundation::{POINT,RECT},Graphics::Gdi::{ClientToScreen,ScreenToClient}};
+    if class_name(pane)!="FocusWindow.Pane" || GetParent(pane).ok()!=Some(host)
+        || GetWindowLongW(pane,GWL_STYLE) as u32 & WS_VISIBLE.0==0{return false;}
+    let mut r=RECT::default();
+    if GetClientRect(pane,&mut r).is_err() || r.right<=2 || r.bottom<=2{return false;}
+    // 最小化时宿主客户区为零，只接受唯一显示的容器。还原后再按实际位置确认。
+    if IsIconic(host).as_bool(){
+        let mut after=HWND::default();
+        while let Ok(other)=FindWindowExW(host,after,w!("FocusWindow.Pane"),PCWSTR::null()){
+            if other!=pane && GetWindowLongW(other,GWL_STYLE) as u32 & WS_VISIBLE.0!=0{return false;}
+            after=other;
+        }
+        return true;
+    }
+    let mut center=POINT{x:r.right/2,y:r.bottom/2};
+    ClientToScreen(pane,&mut center).as_bool() && ScreenToClient(host,&mut center).as_bool()
+        && ChildWindowFromPointEx(host,center,CWP_SKIPINVISIBLE)==pane
+}
+
+// 窗口管理器会去掉主窗边框。只认已验证客户端的唯一可见主窗，绝不按宿主进程清除未读。
+unsafe fn hosted_chat_pid(host:HWND,source:Messenger,paths:&[String])->Option<u32>{
+    use windows::Win32::Foundation::{BOOL,RECT};
+    if !matches!(source,Messenger::Qq|Messenger::Wechat) || class_name(host)!="FocusWindow.Host"
+        || GetWindowLongW(host,GWL_EXSTYLE) as u32 & (WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW).0!=0
+        || GetWindow(host,GW_OWNER).is_ok() || IsHungAppWindow(host).as_bool(){return None;}
+    struct Find<'a>{host:HWND,host_pid:u32,source:Messenger,paths:&'a [String],pid:Option<u32>}
+    unsafe extern "system" fn visit(child:HWND,data:LPARAM)->BOOL{
+        let find=&mut *(data.0 as *mut Find);
+        // 宿主缩到托盘时 IsWindowVisible 会连带返回假。只核对主窗和容器自己的显示标志。
+        let required=(WS_CHILD|WS_VISIBLE).0;
+        if GetWindowLongW(child,GWL_STYLE) as u32 & required!=required
+            || GetWindowLongW(child,GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE).0!=0{return true.into();}
+        let class=class_name(child);
+        let main=if find.source==Messenger::Qq{super::qq::main_class(&class)}else{crate::wechat::main_class(&class)};
+        let mut r=RECT::default();
+        if !main || IsHungAppWindow(child).as_bool(){return true.into();}
+        let Ok(parent)=GetParent(child) else{return true.into()};
+        if parent!=find.host && (window_pid(parent)!=find.host_pid || !active_pane(find.host,parent)){return true.into();}
+        if GetWindowRect(child,&mut r).is_ok() && r.right-r.left>=300 && r.bottom-r.top>=300 && matches(child,find.paths){
+            if find.pid.is_some(){find.pid=None;return false.into();}
+            find.pid=Some(window_pid(child));
+        }
+        true.into()
+    }
+    let mut find=Find{host,host_pid:window_pid(host),source,paths,pid:None};
+    let _=EnumChildWindows(host,Some(visit),LPARAM((&mut find as *mut Find) as isize));
+    find.pid.filter(|pid|*pid!=0)
 }
 
 pub(crate) unsafe fn visible_main_frame(hwnd:HWND,source:Messenger)->bool{
     if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd,GW_OWNER).is_ok(){return false;}
+    let style=GetWindowLongW(hwnd,GWL_STYLE) as u32;
+    if style & WS_CHILD.0!=0{return false;}
     let mut class=[0u16;128];
     let n=GetClassNameW(hwnd,&mut class).max(0) as usize;
-    client_main_frame(source,&String::from_utf16_lossy(&class[..n]),GetWindowLongW(hwnd,GWL_STYLE) as u32,GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)
+    client_main_frame(source,&String::from_utf16_lossy(&class[..n]),style,GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)
 }
 
 pub(crate) unsafe fn usable_main_frame(hwnd:HWND,source:Messenger)->bool{
@@ -162,10 +227,6 @@ pub(crate) fn ancestors(pid:u32,parents:&std::collections::HashMap<u32,u32>)->Ve
         match parents.get(&current){Some(&parent) if parent!=0 && parent!=current && parent!=pid && !chain.contains(&parent)=>{chain.push(parent);current=parent;},_=>break}
     }
     chain
-}
-
-pub(crate) fn foreground_client(sources:&[Messenger])->Option<(Messenger,u32)>{
-    sources.iter().find_map(|&source|unsafe{foreground_main_pid(source,&client_paths(source))}.map(|pid|(source,pid)))
 }
 
 pub(crate) fn class_name(hwnd:HWND)->String{
@@ -207,7 +268,52 @@ pub(crate) unsafe fn visible_main_window_of(pid:u32,source:Messenger,paths:&[Str
     }
     let mut find=Find{pid,source,paths,best:None};
     let _=EnumWindows(Some(visit),LPARAM((&mut find as *mut Find) as isize));
-    find.best.map(|(_,hwnd)|hwnd)
+    if let Some((_,window))=find.best{return Some(window);}
+    embedded_main_host(pid,source,paths,false)
+}
+
+unsafe fn embedded_main_host(pid:u32,source:Messenger,paths:&[String],hidden:bool)->Option<HWND>{
+    if pid==0 || !matches!(source,Messenger::Qq|Messenger::Wechat){return None;}
+    let mut after=HWND::default();
+    let mut target=None;
+    while let Ok(host)=FindWindowExW(HWND::default(),after,w!("FocusWindow.Host"),PCWSTR::null()){
+        after=host;
+        if IsWindowVisible(host).as_bool()==hidden{continue;}
+        let Some(owner)=hosted_chat_pid(host,source,paths) else{continue;};
+        if owner==pid || source==Messenger::Wechat && crate::wechat::account_pid(owner,paths)==pid {
+            if target.is_some(){return None;}
+            target=Some(host);
+        }
+    }
+    target
+}
+
+pub(crate) unsafe fn hidden_chat_host(unread:Unread,paths:&[String],allow_tray:bool)->Option<HWND>{
+    if !allow_tray{return None;}
+    embedded_main_host(unread.pid,unread.source,paths,true)
+}
+
+/// 只在唤起线程等待异步还原。系统接受切换请求后仍要确认当前账号，不能按宿主清除未读。
+pub(crate) unsafe fn activate_embedded_host(host:HWND,unread:Unread,paths:&[String],allow_tray:bool)->bool{
+    let hidden=!IsWindowVisible(host).as_bool();
+    if hidden && !allow_tray{return false;}
+    if (hidden || IsIconic(host).as_bool()) && !ShowWindowAsync(host,SW_RESTORE).as_bool(){return false;}
+    let deadline=Instant::now()+Duration::from_millis(400);
+    let mut requested=false;
+    loop{
+        if IsWindowVisible(host).as_bool() && !IsIconic(host).as_bool(){
+            if !requested && GetForegroundWindow()!=host{
+                let _=SetForegroundWindow(host);
+                requested=true;
+            }
+            if GetForegroundWindow()==host{
+                return main_pid_at_window(host,unread.source,paths)==Some(unread.pid) && GetForegroundWindow()==host;
+            }
+        }
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !IsWindow(host).as_bool(){return false;}
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
 }
 
 pub(crate) fn process_started(process:windows::Win32::Foundation::HANDLE)->Option<u64>{
@@ -245,7 +351,9 @@ pub(crate) fn client_processes(source:Messenger)->Option<Vec<u32>>{
     }
 }
 
-pub enum TaskbarEvent {Status(Messenger,String),Message(Unread)}
+pub(crate) fn qq_flash(pid:u32){super::qq::flash(pid)}
+
+pub enum TaskbarEvent {Status(Messenger,String),Message(Unread,Option<Target>)}
 struct TaskbarEntry {client:Messenger,source:Option<Box<dyn TaskbarSource>>,retry:Option<Instant>,status:String}
 struct ToastEntry {client:Messenger,paths:Vec<String>,history:AccountHistory}
 pub struct ToastAccounts {entries:Vec<ToastEntry>}
@@ -262,11 +370,27 @@ impl ToastAccounts {
             entry.history.observe(at.unwrap_or(0),if at.is_some(){accounts}else{None});
         }
     }
-    pub fn target(&mut self,client:Messenger,id:u32,created:i64)->Option<Target>{
-        self.entries.iter_mut().find(|entry|entry.client==client)?.history.target(id,created,client.adapter().native.ready)
+    pub fn target(&mut self,client:Messenger,id:u32,created:i64,app:&mut String,single_qq:bool)->(Option<Target>,Vec<Target>){
+        let Some(entry)=self.entries.iter_mut().find(|entry|entry.client==client) else{return (None,vec![]);};
+        let history=&mut entry.history;
+        let choices=history.qq_choices(created);
+        if !choices.is_empty(){
+            let signals=if single_qq{super::qq::flashes(&choices)}else{vec![]};
+            if let Some((target,index))=history.qq_flash_target(id,created,&signals){
+                if (client.adapter().native.ready)(target){
+                    *app=crate::tr!("QQ · 账号 {index}","QQ · Account {index}";);
+                    return (Some(target),choices);
+                }
+            }
+            *app=crate::tr!("QQ · 点击选择账号","QQ · Choose account").into();
+        }
+        (history.target(id,created,client.adapter().native.ready),choices)
     }
-    pub fn retain(&mut self,exists:impl Fn(Messenger,u32,i64)->bool){
-        for entry in &mut self.entries{let client=entry.client;entry.history.retain(|id,created|exists(client,id,created));}
+    pub fn retain(&mut self,exists:impl Fn(Messenger,u32,i64)->bool)->Vec<Unread>{
+        self.entries.iter_mut().flat_map(|entry|{
+            let client=entry.client;
+            entry.history.retain(|id,created|exists(client,id,created))
+        }).collect()
     }
 }
 
@@ -274,28 +398,41 @@ pub struct Runtime {
     processes:HashMap<u32,Option<windows::core::Owned<windows::Win32::Foundation::HANDLE>>>,
     targets:HashMap<Unread,Target>,
     taskbar:Vec<TaskbarEntry>,
+    pub qq_choices:Vec<Target>,
 }
 impl Default for Runtime {
-    fn default()->Self{Self{processes:HashMap::new(),targets:HashMap::new(),taskbar:Messenger::ALL.into_iter()
+    fn default()->Self{Self{processes:HashMap::new(),targets:HashMap::new(),qq_choices:Vec::new(),taskbar:Messenger::ALL.into_iter()
         .filter(|client|client.adapter().native.taskbar.is_some()).map(|client|TaskbarEntry{client,source:None,retry:None,status:String::new()}).collect()}}
 }
 impl Runtime {
     pub fn foreground(&self,sources:&[Messenger])->Option<(Messenger,u32)>{
-        let (client,pid)=foreground_client(sources)?;
-        let pid=if client==Messenger::Qq{
-            let accounts=(client.adapter().native.accounts?)(&client_paths(client))?;
-            self.qq_account_pid(pid,&accounts,&parent_processes())?
-        }else{pid};
-        if client.adapter().keep_unidentified && !self.targets.values().any(|target|target.unread.source==client && target.unread.pid==pid){return None;}
-        if self.targets.values().filter(|target|target.unread.source==client && target.unread.pid==pid)
-            .any(|target|!(client.adapter().native.ready)(*target)){return None;}
-        Some((client,pid))
+        let window=unsafe{GetForegroundWindow()};
+        let account=sources.iter().find_map(|&client|{
+            self.foreground_at(window,client,&client_paths(client)).map(|pid|(client,pid))
+        })?;
+        (unsafe{GetForegroundWindow()}==window).then_some(account)
+    }
+    fn foreground_at(&self,window:HWND,client:Messenger,paths:&[String])->Option<u32>{
+        let pid=unsafe{main_pid_at_window(window,client,paths)}?;
+        if client==Messenger::Qq{
+            // 在同一次前台判断中复用托盘和进程快照，下次判断仍重新取样。
+            let (accounts,parents)=super::qq::accounts_with_parents(paths)?;
+            return self.qq_account_pid(pid,&accounts,&parents);
+        }
+        let mut targets=self.targets.values().copied().filter(|target|target.unread.source==client && target.unread.pid==pid).peekable();
+        if client.adapter().keep_unidentified && targets.peek().is_none(){return None;}
+        let ready=targets.all(|target|if Messenger::OFFICE.contains(&client){
+            super::desktop::matches_foreground(target,window,paths)
+        }else{(client.adapter().native.ready)(target)});
+        ready.then_some(pid)
     }
     fn qq_account_pid(&self,pid:u32,accounts:&[Target],parents:&HashMap<u32,u32>)->Option<u32>{
         let mut pids:Vec<_>=accounts.iter().filter(|target|target.unread.source==Messenger::Qq).map(|target|target.unread.pid).collect();
         pids.sort_unstable();pids.dedup();
         let pid=account_tray_pid(pid,&pids,parents)?;
-        self.targets.values().any(|target|target.unread.source==Messenger::Qq && target.unread.pid==pid).then_some(pid)
+        let mut tracked=self.targets.values().filter(|target|target.unread.source==Messenger::Qq && target.unread.pid==pid);
+        let target=*tracked.next()?;
+        (tracked.next().is_none() && super::qq::ready_in(target,accounts)).then_some(pid)
     }
     pub fn poll_taskbar(&mut self,ctx:&eframe::egui::Context,settings:&Settings)->Vec<TaskbarEvent>{
         let mut events=Vec::new();
@@ -309,15 +446,17 @@ impl Runtime {
                 if entry.source.is_none() && entry.retry.is_none_or(|at|at.elapsed()>=Duration::from_secs(10)){
                     match (entry.client.adapter().native.taskbar.unwrap())(ctx.clone()){
                         Ok(source)=>{entry.source=Some(source);entry.retry=None;}
-                        Err(error)=>{entry.retry=Some(Instant::now());entry.status=format!("{error} · 10 秒后重试");events.push(TaskbarEvent::Status(entry.client,entry.status.clone()));}
+                        Err(error)=>{entry.retry=Some(Instant::now());entry.status=format!("{error} · 10 秒后重试");if entry.client!=Messenger::Qq{events.push(TaskbarEvent::Status(entry.client,entry.status.clone()));}}
                     }
                 }
                 if entry.source.is_some(){format!("正在监听 · {}任务栏闪动时提醒",entry.client.name())}else{entry.status.clone()}
             };
+            if entry.client==Messenger::Qq{continue;} // QQ 仍由系统通知提供状态和正文。
             if entry.status!=status{entry.status=status.clone();events.push(TaskbarEvent::Status(entry.client,status));}
             if let Some(source)=&entry.source{
-                for (pid,window) in source.take().into_iter().filter(|(pid,_)|*pid!=0 || entry.client.adapter().keep_unidentified){
-                    events.push(TaskbarEvent::Message(Unread{source:entry.client,pid,window}));
+                for notice in source.take().into_iter().filter(|notice|notice.pid!=0 || entry.client.adapter().keep_unidentified){
+                    let unread=Unread{source:entry.client,pid:notice.pid,window:notice.window};
+                    events.push(TaskbarEvent::Message(unread,notice.started.map(|started|Target{unread,started})));
                 }
             }
         }
@@ -329,10 +468,37 @@ impl Runtime {
         for entry in &self.taskbar{if entry.client==client{if let Some(source)=&entry.source{source.forget(pid);}}}
     }
     pub fn track(&mut self,target:Target)->Result<(),OpenError>{
-        let process=check_target(target)?;
+        let process=check_process(target)?;
+        let unread=target.unread;
+        // 办公客户端的闪动已提供原进程代际。原窗口随后关闭时仍可登记，点击时再核对是否有唯一的替换主窗。
+        if unread.source.adapter().native.strict_window && (unread.window==0
+            || !Messenger::OFFICE.contains(&unread.source) && !original_window_exists(unread)){return Err(OpenError::Unavailable);}
         self.processes.insert(target.unread.pid,Some(process));self.targets.insert(target.unread,target);Ok(())
     }
-    pub fn track_unread(&mut self,unread:Unread)->Result<(),OpenError>{
+    pub fn register_taskbar(&mut self,unread:Unread,target:Option<Target>)->Option<Unread>{
+        if unread.pid==0{return Some(unread);}
+        if !Messenger::OFFICE.contains(&unread.source){
+            return (self.track_unread(unread)!=Err(OpenError::Exited)).then_some(unread);
+        }
+        // 无法将登记失败的闪动显示成已确认账号，也不能事后按 PID 重新认领一个进程。
+        match target.filter(|target|target.unread==unread).map_or(Err(OpenError::Unavailable),|target|self.track(target)){
+            Ok(())=>Some(unread),
+            Err(OpenError::Exited)=>None,
+            Err(error)=>{
+                if !cfg!(test){trace(format!("登记 {} 账号 {} · 窗口 {:#x}：{error:?}",unread.source.name(),unread.pid,unread.window));}
+                Some(Unread::of(unread.source))
+            }
+        }
+    }
+    pub fn replace_opened(&mut self,old:Unread,opened:Target)->Result<(),OpenError>{
+        let previous=self.targets.get(&old).ok_or(OpenError::Unavailable)?;
+        if old.source!=opened.unread.source || old.pid!=opened.unread.pid || previous.started!=opened.started
+            || original_window_exists(old) || !original_window_exists(opened.unread){return Err(OpenError::Unavailable);}
+        self.track(opened)?;
+        self.targets.remove(&old);
+        Ok(())
+    }
+    fn track_unread(&mut self,unread:Unread)->Result<(),OpenError>{
         use windows::Win32::System::Threading::PROCESS_SYNCHRONIZE;
         if unread.pid==0{return Err(OpenError::Unidentified);}
         let process=unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_SYNCHRONIZE,false,unread.pid)}.map_err(process_error)?;
@@ -340,8 +506,19 @@ impl Runtime {
         let started=process_started(*process).ok_or(OpenError::Unavailable)?;
         self.track(Target{unread,started})
     }
+    pub fn choose_qq(&mut self,owner:HWND)->Result<Option<Unread>,OpenError>{
+        let Some(target)=super::qq::choose(owner,&self.qq_choices)? else{return Ok(None);};
+        self.track(target)?;
+        Ok(Some(target.unread))
+    }
     pub fn request(&self,unread:Unread,settings:&Settings)->OpenRequest{
-        OpenRequest{unread,target:self.targets.get(&unread).copied(),allow_tray:(unread.source.adapter().tray_enabled)(settings)}
+        let allow_tray = (unread.source.adapter().tray_enabled)(settings);
+        let shortcut = if allow_tray && unread.source == Messenger::Wechat && settings.wechat_wake_method == WechatWakeMethod::Shortcut {
+            KeyCombination::parse(&settings.wechat_wake_shortcut)
+        } else {
+            None
+        };
+        OpenRequest{unread,target:self.targets.get(&unread).copied(),allow_tray,shortcut}
     }
     pub fn exited(&mut self,unreads:&[Unread])->Vec<Unread>{
         let exited=self.exited_with(unreads,client_processes);
@@ -369,45 +546,57 @@ impl Runtime {
 fn process_error(error:windows::core::Error)->OpenError{
     if error.code()==windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_PARAMETER.0){OpenError::Exited}else{OpenError::Unavailable}
 }
-fn check_target(target:Target)->Result<windows::core::Owned<windows::Win32::Foundation::HANDLE>,OpenError>{unsafe{
+fn check_process(target:Target)->Result<windows::core::Owned<windows::Win32::Foundation::HANDLE>,OpenError>{unsafe{
     use windows::Win32::{Foundation::{WAIT_OBJECT_0,WAIT_TIMEOUT},System::Threading::{WaitForSingleObject,PROCESS_SYNCHRONIZE}};
     let process=windows::core::Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_SYNCHRONIZE,false,target.unread.pid).map_err(process_error)?);
     let started=process_started(*process).ok_or(OpenError::Unavailable)?;
-    if started!=target.started || WaitForSingleObject(*process,0)==WAIT_OBJECT_0{return Err(OpenError::Exited);}
-    if WaitForSingleObject(*process,0)!=WAIT_TIMEOUT{return Err(OpenError::Unavailable);}
-    if target.unread.source.adapter().native.strict_window{
-        let window=HWND(target.unread.window as *mut _);
-        if target.unread.window==0 || !IsWindow(window).as_bool() || window_pid(window)!=target.unread.pid{return Err(OpenError::Unavailable);}
-    }
+    let state=WaitForSingleObject(*process,0);
+    if started!=target.started || state==WAIT_OBJECT_0{return Err(OpenError::Exited);}
+    if state!=WAIT_TIMEOUT{return Err(OpenError::Unavailable);}
     Ok(process)
 }}
+fn original_window_exists(unread:Unread)->bool{
+    let window=HWND(unread.window as *mut _);
+    unsafe{IsWindow(window).as_bool() && window_pid(window)==unread.pid}
+}
+fn resolve_open_target(target:Target,paths:&[String])->Result<Target,OpenError>{
+    if !target.unread.source.adapter().native.strict_window || original_window_exists(target.unread){return Ok(target);}
+    if Messenger::OFFICE.contains(&target.unread.source){
+        if let Some(replacement)=super::desktop::rebuild_target(target,paths){
+            wake_step(format!("原主窗口已重建 · {:#x} → {:#x}",target.unread.window,replacement.unread.window));
+            return Ok(replacement);
+        }
+    }
+    wake_step("原窗口已失效，无法确认唯一的替换主窗");
+    Err(OpenError::Unavailable)
+}
 
 #[derive(Clone,Copy)]
-pub struct OpenRequest {unread:Unread,target:Option<Target>,allow_tray:bool}
+pub struct OpenRequest {unread:Unread,target:Option<Target>,allow_tray:bool,shortcut:Option<KeyCombination>}
 static OPEN:crate::resources::Lane=crate::resources::Lane::new("daozai-messenger-open",1);
 impl OpenRequest {
-    pub fn start(self,ctx:eframe::egui::Context)->Result<mpsc::Receiver<Result<(),OpenError>>,OpenError>{
+    pub fn start(self,ctx:eframe::egui::Context)->Result<mpsc::Receiver<Result<Target,OpenError>>,OpenError>{
         let lease=OPEN.acquire().ok_or(OpenError::Busy)?;
         if self.unread.unidentified(){return Err(OpenError::Unidentified);}
         let (tx,rx)=mpsc::channel();
         lease.spawn(move||{let _=tx.send(self.run());ctx.request_repaint();}).ok_or(OpenError::Unavailable)?;
         Ok(rx)
     }
-    fn run(self)->Result<(),OpenError>{self.run_with_paths(&client_paths(self.unread.source))}
-    pub(crate) fn run_with_paths(self,paths:&[String])->Result<(),OpenError>{
+    fn run(self)->Result<Target,OpenError>{self.run_with_paths(&client_paths(self.unread.source))}
+    pub(crate) fn run_with_paths(self,paths:&[String])->Result<Target,OpenError>{
         WAKE_STEPS.with(|steps|steps.borrow_mut().clear());
         let started=Instant::now();
         let head=format!("唤起 {} 账号 {} · 提醒窗口 {} · 允许托盘={}",
             self.unread.source.name(),self.unread.pid,describe_window(HWND(self.unread.window as *mut _)),self.allow_tray);
         let result=self.attempt(paths);
         let steps=WAKE_STEPS.with(|steps|std::mem::take(&mut *steps.borrow_mut()));
-        let line=wake_line(&head,&steps,&result,started.elapsed());
+        let line=wake_line(&head,&steps,result.as_ref().err(),started.elapsed());
         #[cfg(test)] LAST_WAKE.with(|last|*last.borrow_mut()=line.clone());
         // 测试时不写，免得把模拟数据混进用户的真实诊断日志。
         if !cfg!(test){trace(line);}
         result
     }
-    fn attempt(self,paths:&[String])->Result<(),OpenError>{
+    fn attempt(self,paths:&[String])->Result<Target,OpenError>{
         use windows::Win32::{Foundation::WAIT_OBJECT_0,System::Threading::WaitForSingleObject};
         let Some(target)=self.target else{
             wake_step("提醒未登记到账号进程");
@@ -416,10 +605,15 @@ impl OpenRequest {
         };
         if target.unread!=self.unread{wake_step("登记的账号与提醒不一致");return Err(OpenError::Unavailable);}
         // 句柄保留到整个唤起结束，不能因提醒被关闭而提前允许进程号复用。
-        let process=check_target(target).inspect_err(|error|wake_step(format!("账号进程检查未通过 {error:?}")))?;
+        let process=check_process(target).inspect_err(|error|wake_step(format!("账号进程检查未通过 {error:?}")))?;
+        let target=resolve_open_target(target,paths)?;
         let adapter=self.unread.source.adapter().native;
         if !(adapter.ready)(target){wake_step("客户端尚未就绪");return Err(OpenError::Unavailable);}
-        let result=(adapter.open)(self.unread,paths,self.allow_tray);
+        let result=if let Some(shortcut)=self.shortcut {
+            crate::wechat::open_wechat(target.unread,paths,self.allow_tray,Some(shortcut)).map(|_|target)
+        } else {
+            (adapter.open)(target,paths,self.allow_tray)
+        };
         if unsafe{WaitForSingleObject(*process,0)==WAIT_OBJECT_0}{wake_step("唤起过程中账号进程已退出");Err(OpenError::Exited)}else{result}
     }
 }
@@ -432,7 +626,7 @@ fn validate_unread_with(unread:Unread,discover:impl FnMut(Messenger)->Option<Vec
 pub(crate) fn open_unread_with_paths(unread:Unread,paths:&[String])->Result<(),OpenError>{
     let mut runtime=Runtime::default();
     if unread.pid!=0{runtime.track_unread(unread)?;}
-    runtime.request(unread,&Settings::default()).run_with_paths(paths)
+    runtime.request(unread,&Settings::default()).run_with_paths(paths).map(|_|())
 }
 
 #[cfg(test)]
@@ -458,16 +652,16 @@ mod tests {
         impl Drop for Source{fn drop(&mut self){self.dropped.set(true);}}
         impl TaskbarSource for Source{
             fn registered(&self)->bool{true}
-            fn take(&self)->Vec<(u32,isize)>{self.taken.set(self.taken.get()+1);vec![(100,11),(0,12)]}
+            fn take(&self)->Vec<TaskbarNotice>{self.taken.set(self.taken.get()+1);vec![TaskbarNotice{pid:100,window:11,started:None},TaskbarNotice{pid:0,window:12,started:None}]}
             fn forget(&self,_:u32){}
         }
         let dropped=Rc::new(Cell::new(false));let taken=Rc::new(Cell::new(0));
-        let mut runtime=Runtime{processes:HashMap::new(),targets:HashMap::new(),taskbar:vec![TaskbarEntry{
+        let mut runtime=Runtime{processes:HashMap::new(),targets:HashMap::new(),qq_choices:Vec::new(),taskbar:vec![TaskbarEntry{
             client:Messenger::Wechat,source:Some(Box::new(Source{dropped:dropped.clone(),taken:taken.clone()})),retry:None,status:String::new(),
         }]};
         let mut settings=Settings::default();settings.notifications=true;settings.wechat_notifications=true;
         let ctx=eframe::egui::Context::default();let events=runtime.poll_taskbar(&ctx,&settings);
-        let messages=events.into_iter().filter_map(|event|if let TaskbarEvent::Message(unread)=event{Some(unread)}else{None}).collect::<Vec<_>>();
+        let messages=events.into_iter().filter_map(|event|if let TaskbarEvent::Message(unread,_)=event{Some(unread)}else{None}).collect::<Vec<_>>();
         assert_eq!(messages,[Unread{source:Messenger::Wechat,pid:100,window:11}]);
         settings.notifications=false;let events=runtime.poll_taskbar(&ctx,&settings);
         assert!(dropped.get());assert_eq!(taken.get(),1,"关闭总开关后不能继续取消息");
@@ -489,12 +683,28 @@ mod tests {
         assert_eq!(runtime.qq_account_pid(101,&accounts,&parents),None,"原账号退出后不能转绑剩余账号");
     }
     #[test]
+    fn qq_foreground_snapshot_requires_one_unchanged_registered_target(){
+        let mut runtime=Runtime::default();
+        let unread=Unread{source:Messenger::Qq,pid:100,window:51};
+        let original=Target{unread,started:7};
+        let replaced=Target{unread:Unread{window:52,..unread},..original};
+        let recycled=Target{started:8,..original};
+        runtime.targets.insert(unread,original);
+        let parents=HashMap::from([(101,100)]);
+        assert_eq!(runtime.qq_account_pid(101,&[original],&parents),Some(100));
+        assert_eq!(runtime.qq_account_pid(101,&[replaced],&parents),None);
+        assert_eq!(runtime.qq_account_pid(101,&[recycled],&parents),None);
+        assert_eq!(runtime.qq_account_pid(101,&[original,replaced],&parents),None);
+        runtime.targets.insert(replaced.unread,replaced);
+        assert_eq!(runtime.qq_account_pid(101,&[original],&parents),None);
+    }
+    #[test]
     fn confirming_a_view_only_rearms_that_clients_account(){
         use std::{cell::RefCell,rc::Rc};
         struct Source{client:Messenger,seen:Rc<RefCell<Vec<(Messenger,u32)>>>}
         impl TaskbarSource for Source{
             fn registered(&self)->bool{true}
-            fn take(&self)->Vec<(u32,isize)>{vec![]}
+            fn take(&self)->Vec<TaskbarNotice>{vec![]}
             fn forget(&self,pid:u32){self.seen.borrow_mut().push((self.client,pid));}
         }
         let seen=Rc::new(RefCell::new(vec![]));let mut runtime=Runtime::default();
@@ -503,12 +713,34 @@ mod tests {
         assert_eq!(*seen.borrow(),[(Messenger::Wechat,100),(Messenger::DingTalk,200)]);
     }
     #[test]
+    fn wechat_wake_method_only_sends_a_configured_wechat_shortcut() {
+        let runtime = Runtime::default();
+        let mut settings = Settings::default();
+        let wechat = Unread::of(Messenger::Wechat);
+        assert!(!runtime.request(wechat,&settings).allow_tray);
+        settings.wechat_tray_open = true;
+        settings.wechat_wake_shortcut = "Ctrl+Alt+W".into();
+        assert!(runtime.request(wechat,&settings).allow_tray);
+        assert!(runtime.request(wechat,&settings).shortcut.is_none());
+        settings.wechat_wake_method = WechatWakeMethod::Shortcut;
+        assert!(runtime.request(wechat,&settings).shortcut.is_some());
+        assert!(runtime.request(Unread::of(Messenger::Qq),&settings).shortcut.is_none());
+        settings.wechat_tray_open = false;
+        assert!(runtime.request(wechat,&settings).shortcut.is_none());
+        settings.wechat_tray_open = true;
+        settings.wechat_wake_shortcut = "unknown".into();
+        let request = runtime.request(wechat,&settings);
+        assert!(request.shortcut.is_none());
+        assert!(request.allow_tray);
+    }
+
+    #[test]
     fn opening_clients_share_one_worker_slot_until_the_worker_finishes(){
         let (release,wait)=mpsc::channel();let (started,ready)=mpsc::channel();
         let lease=OPEN.acquire().unwrap();let worker=lease.spawn(move||{started.send(()).unwrap();let _=wait.recv();}).unwrap();
         ready.recv_timeout(Duration::from_secs(2)).unwrap();
         for source in Messenger::ALL{
-            let result=OpenRequest{unread:Unread::of(source),target:None,allow_tray:true}.start(eframe::egui::Context::default());
+            let result=OpenRequest{unread:Unread::of(source),target:None,allow_tray:true,shortcut:None}.start(eframe::egui::Context::default());
             assert!(matches!(result,Err(OpenError::Busy)),"各客户端必须共用上限");
         }
         release.send(()).unwrap();worker.join().unwrap();assert_eq!(OPEN.active(),0);
@@ -522,12 +754,192 @@ mod tests {
         runtime.track(wx).unwrap();runtime.track(qq).unwrap();
         assert_eq!(runtime.request(wx.unread,&Settings::default()).target,Some(wx));
         assert_eq!(runtime.request(qq.unread,&Settings::default()).target,Some(qq));
-        let wrong=OpenRequest{unread:wx.unread,target:Some(qq),allow_tray:true}.run_with_paths(&[]);
+        let wrong=OpenRequest{unread:wx.unread,target:Some(qq),allow_tray:true,shortcut:None}.run_with_paths(&[]);
         runtime.exited_with(&[wx.unread],|_|None);DestroyWindow(window).unwrap();
         assert_eq!(wrong,Err(OpenError::Unavailable));assert_eq!(runtime.targets.len(),1);assert!(runtime.targets.contains_key(&wx.unread));
     }}
+    #[test]
+    fn office_registration_keeps_the_verified_process_when_the_original_window_is_destroyed(){unsafe{
+        use windows::Win32::System::{LibraryLoader::GetModuleHandleW,Threading::GetCurrentProcess};
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let class=w!("QtDaozaiRebuildQWindowIcon");
+        let instance=GetModuleHandleW(None).unwrap().into();
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        let create=||CreateWindowExW(WINDOW_EX_STYLE(0x100),class,w!(""),WINDOW_STYLE(0x860f0000),-10000,-10000,800,600,None,None,instance,None).unwrap();
+        let window=create();
+        let target=Target{unread:Unread{source:Messenger::DingTalk,pid:std::process::id(),window:window.0 as isize},started:process_started(GetCurrentProcess()).unwrap()};
+        DestroyWindow(window).unwrap();
+        let window=create();
+        let replacement=Target{unread:Unread{window:window.0 as isize,..target.unread},..target};
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let mut runtime=Runtime::default();
+        assert_eq!(runtime.register_taskbar(target.unread,None),Some(Unread::of(Messenger::DingTalk)),"缺少原闪动的代际证据时，不能把提醒显示为已确认账号");
+        assert_eq!(runtime.register_taskbar(target.unread,Some(Target{started:target.started+1,..target})),None,"不能把旧进程的提醒交给复用 PID 的进程");
+        assert_eq!(runtime.register_taskbar(target.unread,Some(target)),Some(target.unread),"窗口重建后仍可登记原进程代际");
+        assert_eq!(runtime.request(target.unread,&Settings::default()).target,Some(target));
+        assert_eq!(resolve_open_target(target,&paths),Ok(replacement));
+        let ambiguous=create();
+        assert_eq!(resolve_open_target(target,&paths),Err(OpenError::Unavailable),"同进程多个候选不能猜替换窗口");
+        DestroyWindow(ambiguous).unwrap();
+        assert_eq!(runtime.replace_opened(target.unread,Target{started:target.started+1,..replacement}),Err(OpenError::Unavailable));
+        runtime.replace_opened(target.unread,replacement).unwrap();
+        assert_eq!(runtime.targets.get(&target.unread),None);
+        assert_eq!(runtime.targets.get(&replacement.unread),Some(&replacement));
+        DestroyWindow(window).unwrap();
+    }}
+    #[test]
+    fn hosted_chat_only_confirms_one_visible_verified_account(){unsafe{
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        let pid=std::process::id();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let class=w!("FocusWindow.Host");
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        let pane=w!("FocusWindow.Pane");
+        RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:pane,..Default::default()});
+        for (source,client) in [(Messenger::Qq,w!("Chrome_WidgetWin_1")),(Messenger::Wechat,w!("WeChatMainWndForPC"))] {
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:client,..Default::default()});
+            let host=CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,800,600,None,None,instance,None).unwrap();
+            let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+            let child=||CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+            let first=child();
+            let foreground=main_pid_at_window(host,source,&paths);
+            let target=visible_main_window_of(pid,source,&paths);
+            let untrusted=main_pid_at_window(host,source,&[]);
+            let wrong=visible_main_window_of(pid+1,source,&paths);
+            let second=child();
+            let ambiguous=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(second,SW_HIDE);
+            let _=ShowWindow(first,SW_HIDE);
+            let hidden=main_pid_at_window(host,source,&paths);
+            let panel=|class|CreateWindowExW(WINDOW_EX_STYLE(0),class,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,host,None,instance,None).unwrap();
+            let embed=|parent|CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,parent,None,instance,None).unwrap();
+            let active=panel(pane);
+            embed(active);
+            let showing=main_pid_at_window(host,source,&paths);
+            let other=panel(pane);
+            SetWindowPos(other,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE).unwrap();
+            let covered=main_pid_at_window(host,source,&paths);
+            let blocked=visible_main_window_of(pid,source,&paths);
+            embed(other);
+            let top=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(other,SW_HIDE);
+            let _=ShowWindow(active,SW_HIDE);
+            embed(panel(w!("STATIC")));
+            let unrelated=main_pid_at_window(host,source,&paths);
+            DestroyWindow(host).unwrap();
+            assert_eq!(foreground,Some(pid));
+            assert_eq!(target,Some(host));
+            assert_eq!((untrusted,wrong,ambiguous,hidden),(None,None,None,None));
+            assert_eq!((showing,covered,blocked,top,unrelated),(Some(pid),None,None,Some(pid),None));
+        }
+    }}
+
+    #[test]
+    fn embedded_main_host_lookup_preserves_hidden_and_covered_accounts(){unsafe{
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        let pid=std::process::id();
+        for class in [w!("FocusWindow.Host"),w!("FocusWindow.Pane"),w!("Qt51514QWindowIcon"),w!("TXGuiFoundation")]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+        }
+        for (source,client) in [(Messenger::Qq,w!("TXGuiFoundation")),(Messenger::Wechat,w!("Qt51514QWindowIcon"))]{
+            let host=CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Host"),w!(""),WS_OVERLAPPEDWINDOW,-10000,-10000,900,700,None,None,instance,None).unwrap();
+            let panel=||CreateWindowExW(WINDOW_EX_STYLE(0),w!("FocusWindow.Pane"),w!(""),WS_CHILD|WS_VISIBLE,0,0,800,600,host,None,instance,None).unwrap();
+            let pane=panel();
+            let child=CreateWindowExW(WINDOW_EX_STYLE(0),client,w!(""),WS_CHILD|WS_VISIBLE,0,0,600,500,pane,None,instance,None).unwrap();
+            let unread=Unread{source,pid,window:0};
+            let wake=||hidden_chat_host(unread,&paths,true);
+            let disabled=hidden_chat_host(unread,&paths,false);
+            let hidden=wake();
+            let stale=embedded_main_host(pid+1,source,&paths,true);
+            let untrusted=embedded_main_host(pid,source,&[],true);
+            let seen=main_pid_at_window(host,source,&paths);
+            let visible=visible_main_window_of(pid,source,&paths);
+            let _=ShowWindow(child,SW_HIDE);
+            let inactive=wake();
+            let _=ShowWindow(child,SW_SHOWNOACTIVATE);
+            let cover=panel();
+            SetWindowPos(cover,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE).unwrap();
+            let blocked=wake();
+            let _=ShowWindow(cover,SW_HIDE);
+            let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+            let shown=visible_main_window_of(pid,source,&paths);
+            let no_restore=wake();
+            let _=ShowWindow(host,SW_SHOWMINNOACTIVE);
+            let minimized=visible_main_window_of(pid,source,&paths);
+            let minimized_seen=main_pid_at_window(host,source,&paths);
+            let _=ShowWindow(cover,SW_SHOWNOACTIVATE);
+            let uncertain=visible_main_window_of(pid,source,&paths);
+            DestroyWindow(host).unwrap();
+            assert_eq!(hidden,Some(host),"允许从托盘唤起时，应认出隐藏宿主里的唯一活动账号");
+            assert_eq!(disabled,None,"关闭托盘唤起时不尝试显示隐藏的宿主");
+            assert_eq!((stale,untrusted,seen,visible,inactive,blocked),(None,None,None,None,None,None));
+            assert_eq!((shown,no_restore,minimized,minimized_seen),(Some(host),None,Some(host),None));
+            assert_eq!(uncertain,None,"最小化时多个显示中的容器不能猜测账号");
+        }
+    }}
+
+    #[test]
+    fn embedded_child_with_old_title_bar_is_not_a_top_level_frame(){
+        let style=(WS_CHILD|WS_SYSMENU|WS_MINIMIZEBOX).0;
+        assert!(!frame_style("Chrome_WidgetWin_1",style,0));
+        assert!(!frame_style("Qt51514QWindowIcon",style,0));
+    }
+
+    #[test]
+    fn manual_foreground_accepts_only_the_original_office_accounts_rebuilt_main_window(){unsafe{
+        use windows::Win32::System::{LibraryLoader::GetModuleHandleW,Threading::GetCurrentProcess};
+        unsafe extern "system" fn proc(h:HWND,m:u32,w:WPARAM,l:LPARAM)->LRESULT{DefWindowProcW(h,m,w,l)}
+        let instance=GetModuleHandleW(None).unwrap().into();
+        let pid=std::process::id();
+        let started=process_started(GetCurrentProcess()).unwrap();
+        let paths=[normalized(&std::env::current_exe().unwrap().to_string_lossy())];
+        for (client,class,title) in [
+            (Messenger::Feishu,w!("Chrome_WidgetWin_1"),w!("飞书")),
+            (Messenger::DingTalk,w!("StandardFrame_DingTalk"),w!("钉钉")),
+            (Messenger::WeCom,w!("WeWorkWindow"),w!("企业微信")),
+        ]{
+            RegisterClassW(&WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class,..Default::default()});
+            let create=||{
+                let window=CreateWindowExW(WINDOW_EX_STYLE(0),class,title,WS_OVERLAPPEDWINDOW,-10000,-10000,800,600,None,None,instance,None).unwrap();
+                let _=ShowWindow(window,SW_SHOWNOACTIVATE);
+                window
+            };
+            let old=create();
+            let original=Target{unread:Unread{source:client,pid,window:old.0 as isize},started};
+            let mut runtime=Runtime::default();
+            assert_eq!(runtime.foreground_at(old,client,&paths),None,"没有原账号登记时不得认领前台窗口");
+            assert_eq!(runtime.register_taskbar(original.unread,Some(original)),Some(original.unread));
+            assert_eq!(runtime.foreground_at(old,client,&paths),Some(pid));
+            let rebuilt=create();
+            assert_eq!(runtime.foreground_at(rebuilt,client,&paths),None,"原窗口仍在时不得把另一个主窗当成重建");
+            DestroyWindow(old).unwrap();
+            let extra=create();
+            assert_eq!(runtime.foreground_at(rebuilt,client,&paths),None,"同进程多个合格候选时保留提醒");
+            DestroyWindow(extra).unwrap();
+            let popup=CreateWindowExW(WS_EX_TOOLWINDOW,class,title,WS_VISIBLE|WS_POPUP,-10000,-10000,800,600,None,None,instance,None).unwrap();
+            assert_eq!(runtime.foreground_at(popup,client,&paths),None,"同进程的辅助窗不能触发清理");
+            DestroyWindow(popup).unwrap();
+            let _=ShowWindow(rebuilt,SW_SHOWMINNOACTIVE);
+            assert_eq!(runtime.foreground_at(rebuilt,client,&paths),None,"新窗口仍最小化时保留提醒");
+            let _=ShowWindow(rebuilt,SW_SHOWNOACTIVATE);
+            assert_eq!(runtime.foreground_at(rebuilt,client,&paths),Some(pid),"原账号唯一的新主窗可确认查看");
+            assert_eq!(runtime.request(original.unread,&Settings::default()).target,Some(original),"确认查看不应改写已登记的原提醒");
+            let other=Target{unread:Unread{pid:pid+1,..original.unread},..original};
+            runtime.targets.remove(&original.unread);
+            runtime.targets.insert(other.unread,other);
+            assert_eq!(runtime.foreground_at(rebuilt,client,&paths),None,"前台的新窗口不能清另一个账号");
+            runtime.targets.insert(original.unread,Target{started:started+1,..original});
+            assert_eq!(runtime.foreground_at(rebuilt,client,&paths),None,"相同 PID 的新进程不能清旧提醒");
+            DestroyWindow(rebuilt).unwrap();
+        }
+    }}
     fn open_qq_target(target:Target)->Result<(),String>{
-        OpenRequest{unread:target.unread,target:Some(target),allow_tray:true}.run().map_err(|error|error.message(target.unread.source))
+        OpenRequest{unread:target.unread,target:Some(target),allow_tray:true,shortcut:None}.run().map(|_|()).map_err(|error|error.message(target.unread.source))
     }
     struct ClientProcess(std::process::Child);
     impl ClientProcess {
@@ -666,9 +1078,9 @@ mod tests {
     }}
     #[test]
     fn wake_line_reports_success_and_steps_in_order(){
-        let ok=wake_line("唤起 钉钉 账号 7",&["切前台 0x1 StandardFrame_DingTalk 进程 7".into(),"系统已接受".into()],&Ok(()),Duration::from_millis(12));
+        let ok=wake_line("唤起 钉钉 账号 7",&["切前台 0x1 StandardFrame_DingTalk 进程 7".into(),"系统已接受".into()],None,Duration::from_millis(12));
         assert_eq!(ok,"唤起 钉钉 账号 7 → 切前台 0x1 StandardFrame_DingTalk 进程 7 → 系统已接受 → 结果:已发出打开请求 用时12ms");
-        let failed=wake_line("唤起 微信 账号 9",&[],&Err(OpenError::Failed("未能唤起微信（T3）".into())),Duration::ZERO);
+        let failed=wake_line("唤起 微信 账号 9",&[],Some(&OpenError::Failed("未能唤起微信（T3）".into())),Duration::ZERO);
         assert!(failed.contains("→ - →") && failed.contains("失败 Failed(\"未能唤起微信（T3）\")"));
     }
     #[test]
