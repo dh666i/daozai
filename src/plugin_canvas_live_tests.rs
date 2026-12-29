@@ -316,7 +316,7 @@ fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
     let mut sheets = std::array::from_fn(|_| None);
     sheets[crate::pet_expressions::Expression::Praised as usize] = Some(bytes.into_inner());
     let sheets = Arc::new(sheets);
-    for (mood, animated) in [("praised", true), ("sleeping", false)] {
+    for (mood, uses_sheet) in [("praised", true), ("sleeping", false)] {
         let canvas = Arc::new(
             Canvas::parse(json!({"height":80,"nodes":[
                 {"pet":{"id":"runner","at":[45,40],"size":28,"mood":mood,"motion":"none"}}
@@ -359,8 +359,10 @@ fn plugin_canvas_host_pet_uses_installed_sheet_and_sleep_stays_idle() {
                     });
             },
         );
-        if animated {
-            assert_eq!(result.repaint_after, Some(crate::display_layout::DEFAULT_INTERACTION_INTERVAL));
+        if uses_sheet {
+            let expected = crate::bar_layout::animations_enabled()
+                .then_some(crate::display_layout::DEFAULT_INTERACTION_INTERVAL);
+            assert_eq!(result.repaint_after, expected);
             assert!(out
                 .textures_delta
                 .set
